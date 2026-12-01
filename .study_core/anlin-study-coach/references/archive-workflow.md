@@ -2,10 +2,10 @@
 
 The helper lives in `scripts/archive.py`. Use the Python runtime available on the current machine; it uses only the standard library.
 
-For the default folder:
+For the default folder (adjust `$root` to the actual homework_root on this machine):
 
 ```powershell
-$root = 'E:\孩子作业照片'
+$root = 'E:\安琳作业照片'
 $helper = Join-Path $root '.study_core\anlin-study-coach\scripts\archive.py'
 python $helper --root $root scan --json
 python $helper --root $root status --json
@@ -29,4 +29,3 @@ The exact required fields and permitted values are in [record-schema.md](record-
 If the SQLite query cache is missing or needs recovery, run `rebuild`; it reconstructs the cache from the manifest and immutable analysis records. A missing source photo must stay explicitly missing while its historical analysis remains available. Do not interpret cache recovery as new homework or a new attempt.
 
 For learning review, call `report` first and read the immutable records under `.study/records/` for question-level evidence. Keep generated practice and its later result distinct from original homework evidence.
-
