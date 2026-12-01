@@ -1,0 +1,4 @@
+interface:
+  display_name: "孩子学习顾问"
+  short_description: "批改作业并积累学习档案"
+  default_prompt: "处理这个学习档案中新加入的作业照片。"

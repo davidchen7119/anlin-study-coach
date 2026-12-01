@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""Local, image-grounded learning archive for the the child study workflow.
+
+This tool inventories and stores model-produced analysis. It does not perform
+OCR, read images, grade homework, or infer mastery.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+
+SCHEMA_VERSION = 1
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+DATE_COMPACT = re.compile(r"^\d{8}$")
+DATE_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+BATCH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$")
+QUESTION_STATUSES = {"original_visible", "corrected_only", "ambiguous", "not_answered"}
+VERDICTS = {"correct", "incorrect", "uncertain", "not_answered", "excluded"}
+CONFIDENCE = {"high", "medium", "low"}
+PROCESSING = {"reviewed", "needs_followup"}
+OBSERVATION_STRENGTH = {"single_observation", "repeated_in_batch", "cross_date"}
+
+
+class ArchiveError(Exception):
+    """A user-correctable archive or input error."""
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def json_bytes(value: Any) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def load_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArchiveError(f"无法读取 JSON 文件 {path}: {exc}") from exc
+
+
+def write_atomic(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            target.write(payload)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temp_name, path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_root(root: Path) -> Path:
+    root = root.expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        raise ArchiveError(f"学习照片目录不存在或不是文件夹: {root}")
+    return root
+
+
+def archive_date_from_folder(name: str) -> str | None:
+    if DATE_COMPACT.fullmatch(name):
+        try:
+            return datetime.strptime(name, "%Y%m%d").date().isoformat()
+        except ValueError:
+            return None
+    if DATE_ISO.fullmatch(name):
+        try:
+            return date.fromisoformat(name).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def safe_relative_path(root: Path, raw_path: str) -> tuple[str, Path]:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ArchiveError("图片 rel_path 必须是非空相对路径")
+    if "\\" in raw_path:
+        raise ArchiveError(f"请在 rel_path 使用正斜线: {raw_path}")
+    rel = Path(raw_path)
+    if rel.is_absolute() or any(part in {"", ".", ".."} for part in raw_path.split("/")):
+        raise ArchiveError(f"不允许绝对路径或路径回跳: {raw_path}")
+    candidate = (root / Path(*raw_path.split("/"))).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise ArchiveError(f"图片路径超出作业目录: {raw_path}") from exc
+    return rel.as_posix(), candidate
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise ArchiveError(f"无法读取照片 {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def file_metadata(path: Path) -> dict[str, Any]:
+    stat = path.stat()
+    return {"size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def study_paths(root: Path) -> dict[str, Path]:
+    base = root / ".study"
+    return {
+        "base": base,
+        "manifest": base / "manifest.json",
+        "records": base / "records",
+        "database": base / "learning.db",
+        "reports": base / "reports",
+    }
+
+
+def read_manifest(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"schema_version": SCHEMA_VERSION, "updated_at": None, "images": {}}
+    manifest = load_json(path)
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ArchiveError(f"Manifest 格式不支持，请保留原文件并检查: {path}")
+    images = manifest.get("images")
+    if not isinstance(images, dict):
+        raise ArchiveError(f"Manifest 缺少 images 字典: {path}")
+    return manifest
+
+
+def iter_images(root: Path) -> Iterable[tuple[str, str, str, Path]]:
+    """Yield subject, archive date, root-relative path, image path."""
+    for subject_dir in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
+        if not subject_dir.is_dir() or subject_dir.name.startswith("."):
+            continue
+        for date_dir in sorted(subject_dir.iterdir(), key=lambda item: item.name.casefold()):
+            if not date_dir.is_dir() or date_dir.name.startswith("."):
+                continue
+            archive_date = archive_date_from_folder(date_dir.name)
+            if not archive_date:
+                continue
+            for image_path in sorted(date_dir.iterdir(), key=lambda item: item.name.casefold()):
+                if image_path.name.startswith(".") or not image_path.is_file():
+                    continue
+                if image_path.suffix.lower() not in IMAGE_SUFFIXES:
+                    continue
+                rel_path = image_path.relative_to(root).as_posix()
+                _, resolved_path = safe_relative_path(root, rel_path)
+                yield subject_dir.name, archive_date, rel_path, resolved_path
+
+
+@contextmanager
+def parse_db_connection(db_path: Path):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path, timeout=15)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 15000")
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def init_database(db_path: Path) -> None:
+    with parse_db_connection(db_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS batches (
+                batch_id TEXT PRIMARY KEY,
+                subject TEXT NOT NULL,
+                analyzed_on TEXT NOT NULL,
+                record_sha256 TEXT NOT NULL,
+                record_path TEXT NOT NULL,
+                ingested_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS batch_images (
+                batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+                image_sha256 TEXT NOT NULL,
+                rel_paths_json TEXT NOT NULL,
+                processing_status TEXT NOT NULL,
+                PRIMARY KEY (batch_id, image_sha256)
+            );
+            CREATE TABLE IF NOT EXISTS questions (
+                batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+                question_id TEXT NOT NULL,
+                source_paths_json TEXT NOT NULL,
+                answer_status TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                review_required INTEGER NOT NULL,
+                initial_answer TEXT,
+                correct_answer TEXT,
+                correction TEXT,
+                confidence TEXT NOT NULL,
+                knowledge_points_json TEXT NOT NULL,
+                error_types_json TEXT NOT NULL,
+                evidence_note TEXT NOT NULL,
+                manual_confirmed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (batch_id, question_id)
+            );
+            CREATE TABLE IF NOT EXISTS observations (
+                batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+                observation_index INTEGER NOT NULL,
+                knowledge_point TEXT NOT NULL,
+                finding TEXT NOT NULL,
+                evidence_question_ids_json TEXT NOT NULL,
+                strength TEXT NOT NULL,
+                suggested_next_step TEXT NOT NULL,
+                PRIMARY KEY (batch_id, observation_index)
+            );
+            CREATE TABLE IF NOT EXISTS review_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT,
+                question_id TEXT,
+                event_date TEXT,
+                result TEXT,
+                notes TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_batches_subject_date ON batches(subject, analyzed_on);
+            CREATE INDEX IF NOT EXISTS idx_questions_verdict ON questions(verdict);
+            """
+        )
+
+
+def scan_archive(root: Path) -> dict[str, Any]:
+    root = ensure_root(root)
+    paths = study_paths(root)
+    manifest = read_manifest(paths["manifest"])
+    previous = manifest["images"]
+    discovered: dict[str, dict[str, Any]] = {}
+
+    for subject, archive_date, rel_path, path in iter_images(root):
+        digest = file_sha256(path)
+        item = discovered.setdefault(
+            digest,
+            {"image_sha256": digest, "image_id": digest[:16], "paths": {}, "subjects": set(), "archive_dates": set()},
+        )
+        item["paths"][rel_path] = {"status": "present", **file_metadata(path)}
+        item["subjects"].add(subject)
+        item["archive_dates"].add(archive_date)
+
+    updated: dict[str, Any] = {}
+    for digest, prior in previous.items():
+        if not isinstance(prior, dict) or not isinstance(prior.get("paths"), dict):
+            raise ArchiveError(f"Manifest 中圖片記錄格式錯誤: {digest}")
+        paths_state = {
+            rel: {**details, "status": "missing"}
+            for rel, details in prior["paths"].items()
+            if isinstance(details, dict)
+        }
+        updated[digest] = {
+            "image_sha256": digest,
+            "image_id": digest[:16],
+            "paths": paths_state,
+            "subjects": sorted(prior.get("subjects", [])),
+            "archive_dates": sorted(prior.get("archive_dates", [])),
+        }
+
+    for digest, item in discovered.items():
+        record = updated.setdefault(digest, {"image_sha256": digest, "image_id": digest[:16], "paths": {}, "subjects": [], "archive_dates": []})
+        record["paths"].update(item["paths"])
+        # Filter metadata describes current aliases. Missing historical aliases
+        # remain in `paths`, rather than making an old date look present.
+        record["subjects"] = sorted(item["subjects"])
+        record["archive_dates"] = sorted(item["archive_dates"])
+
+    manifest_out = {"schema_version": SCHEMA_VERSION, "updated_at": now_iso(), "images": updated}
+    write_atomic(paths["manifest"], json_bytes(manifest_out))
+
+    images_out = []
+    for digest, item in discovered.items():
+        images_out.append(
+            {
+                "image_id": digest[:16],
+                "image_sha256": digest,
+                "rel_paths": sorted(item["paths"]),
+                "subject": next(iter(item["subjects"])) if len(item["subjects"]) == 1 else None,
+                "archive_date": next(iter(item["archive_dates"])) if len(item["archive_dates"]) == 1 else None,
+                "subjects": sorted(item["subjects"]),
+                "archive_dates": sorted(item["archive_dates"]),
+            }
+        )
+    return {
+        "root": str(root),
+        "discovered_paths": sum(len(item["paths"]) for item in discovered.values()),
+        "unique_images": len(images_out),
+        "duplicate_content_paths": sum(max(0, len(item["rel_paths"]) - 1) for item in images_out),
+        "missing_paths": sum(
+            1
+            for item in updated.values()
+            for path_item in item["paths"].values()
+            if path_item.get("status") == "missing"
+        ),
+        "images": images_out,
+    }
+
+
+def list_record_files(root: Path) -> list[Path]:
+    records_dir = study_paths(root)["records"]
+    if not records_dir.exists():
+        return []
+    return sorted(records_dir.glob("*.json"), key=lambda path: path.name.casefold())
+
+
+def load_records(root: Path) -> list[dict[str, Any]]:
+    records = []
+    for path in list_record_files(root):
+        record = load_json(path)
+        if not isinstance(record, dict) or not isinstance(record.get("batch_id"), str):
+            raise ArchiveError(f"档案文件内容格式错误: {path}")
+        records.append(record)
+    return records
+
+
+def indexed_images(root: Path) -> dict[str, dict[str, Any]]:
+    manifest = read_manifest(study_paths(root)["manifest"])
+    records = sorted(load_records(root), key=lambda item: (item["analyzed_on"], item.get("recorded_at", ""), item["batch_id"]))
+    status_by_sha: dict[str, str] = {}
+    for record in records:
+        grouped: dict[str, list[str]] = defaultdict(list)
+        for image in record.get("images", []):
+            sha = image.get("image_sha256")
+            status = image.get("processing_status")
+            if sha and status in PROCESSING:
+                grouped[sha].append(status)
+        for sha, states in grouped.items():
+            status_by_sha[sha] = "needs_followup" if "needs_followup" in states else "reviewed"
+    output: dict[str, dict[str, Any]] = {}
+    for sha, data in manifest["images"].items():
+        present = sorted(path for path, info in data["paths"].items() if info.get("status") == "present")
+        missing = sorted(path for path, info in data["paths"].items() if info.get("status") == "missing")
+        state = status_by_sha.get(sha, "new")
+        output[sha] = {
+            "image_id": sha[:16],
+            "image_sha256": sha,
+            "rel_paths": present,
+            "missing_paths": missing,
+            "subject": data.get("subjects", [None])[0] if len(data.get("subjects", [])) == 1 else None,
+            "archive_date": data.get("archive_dates", [None])[0] if len(data.get("archive_dates", [])) == 1 else None,
+            "subjects": data.get("subjects", []),
+            "archive_dates": data.get("archive_dates", []),
+            "state": state,
+        }
+    return output
+
+
+def validate_iso_date(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not DATE_ISO.fullmatch(value):
+        raise ArchiveError(f"{field} 必须使用 YYYY-MM-DD 格式")
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise ArchiveError(f"{field} 不是有效日期: {value}") from exc
+
+
+def require_string(obj: dict[str, Any], key: str, where: str, nullable: bool = False) -> str | None:
+    if key not in obj:
+        raise ArchiveError(f"{where} 缺少字段 {key}")
+    value = obj[key]
+    if nullable and value is None:
+        return None
+    if not isinstance(value, str):
+        raise ArchiveError(f"{where}.{key} 必须是文本" + ("或 null" if nullable else ""))
+    return value
+
+
+def require_string_list(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ArchiveError(f"{field} 必须是文本数组")
+    return value
+
+
+def normalize_and_validate_record(root: Path, raw: Any, verify_files: bool = True) -> dict[str, Any]:
+    root = ensure_root(root)
+    if not isinstance(raw, dict):
+        raise ArchiveError("分析档案顶层必须是 JSON 对象")
+    if raw.get("schema_version") != SCHEMA_VERSION:
+        raise ArchiveError(f"schema_version 必须为 {SCHEMA_VERSION}")
+    batch_id = raw.get("batch_id")
+    if not isinstance(batch_id, str) or not BATCH_ID.fullmatch(batch_id):
+        raise ArchiveError("batch_id 必须是 2–80 位字母、数字、点、下划线或连字符")
+    analyzed_on = validate_iso_date(raw.get("analyzed_on"), "analyzed_on")
+    assignment_date = raw.get("assignment_date")
+    if assignment_date is not None:
+        assignment_date = validate_iso_date(assignment_date, "assignment_date")
+    subject = raw.get("subject")
+    if not isinstance(subject, str) or not subject.strip() or subject.startswith("."):
+        raise ArchiveError("subject 必须是非空科目名")
+    require_string(raw, "coverage_note", "analysis")
+    archive_dates = raw.get("archive_dates")
+    if not isinstance(archive_dates, list) or not archive_dates:
+        raise ArchiveError("archive_dates 必须是非空日期数组")
+    archive_dates = sorted({validate_iso_date(value, "archive_dates") for value in archive_dates})
+
+    images_raw = raw.get("images")
+    if not isinstance(images_raw, list) or not images_raw:
+        raise ArchiveError("images 必须是非空数组")
+    images: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    computed_dates: set[str] = set()
+    for index, image in enumerate(images_raw):
+        where = f"images[{index}]"
+        if not isinstance(image, dict):
+            raise ArchiveError(f"{where} 必须是对象")
+        rel_path = require_string(image, "rel_path", where)
+        assert isinstance(rel_path, str)
+        rel_path, file_path = safe_relative_path(root, rel_path)
+        if rel_path in seen_paths:
+            raise ArchiveError(f"图片路径重复: {rel_path}")
+        seen_paths.add(rel_path)
+        if file_path.suffix.lower() not in IMAGE_SUFFIXES:
+            raise ArchiveError(f"图片格式不受支持: {rel_path}")
+        if verify_files and not file_path.is_file():
+            raise ArchiveError(f"图片不存在: {rel_path}")
+        parts = rel_path.split("/")
+        if len(parts) != 3 or parts[0] != subject:
+            raise ArchiveError(f"图片路径必须与科目 {subject} 匹配并符合 科目/日期/文件 结构: {rel_path}")
+        path_date = archive_date_from_folder(parts[1])
+        if not path_date:
+            raise ArchiveError(f"图片目录名不是有效归档日期: {rel_path}")
+        computed_dates.add(path_date)
+        provided_digest = image.get("image_sha256")
+        if verify_files:
+            digest = file_sha256(file_path)
+            if provided_digest is not None and provided_digest != digest:
+                raise ArchiveError(f"图片哈希与档案不一致: {rel_path}")
+        else:
+            if not isinstance(provided_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", provided_digest):
+                raise ArchiveError(f"历史档案缺少有效 image_sha256: {rel_path}")
+            digest = provided_digest
+        status = image.get("processing_status")
+        if status not in PROCESSING:
+            raise ArchiveError(f"{where}.processing_status 必须是 reviewed 或 needs_followup")
+        note = require_string(image, "note", where)
+        images.append(
+            {
+                "rel_path": rel_path,
+                "image_sha256": digest,
+                "processing_status": status,
+                "note": note,
+            }
+        )
+    if computed_dates != set(archive_dates):
+        raise ArchiveError(
+            "archive_dates 必须与图片所在日期目录一致；它是归档日期，不是确认过的实际作业日期。"
+        )
+
+    questions_raw = raw.get("questions")
+    if not isinstance(questions_raw, list):
+        raise ArchiveError("questions 必须是数组")
+    questions: list[dict[str, Any]] = []
+    question_ids: set[str] = set()
+    batch_paths = {image["rel_path"] for image in images}
+    for index, question in enumerate(questions_raw):
+        where = f"questions[{index}]"
+        if not isinstance(question, dict):
+            raise ArchiveError(f"{where} 必须是对象")
+        question_id = require_string(question, "question_id", where)
+        assert isinstance(question_id, str)
+        if not question_id or question_id in question_ids:
+            raise ArchiveError(f"question_id 必须非空且在本批次唯一: {question_id}")
+        question_ids.add(question_id)
+        source_paths = require_string_list(question.get("source_paths"), f"{where}.source_paths")
+        if not source_paths:
+            raise ArchiveError(f"{where}.source_paths 不能为空")
+        normalized_sources = []
+        for raw_source in source_paths:
+            source_rel, _ = safe_relative_path(root, raw_source)
+            if source_rel not in batch_paths:
+                raise ArchiveError(f"{where}.source_paths 引用了不属于本批次的图片: {source_rel}")
+            normalized_sources.append(source_rel)
+        locator = require_string(question, "locator", where)
+        stem = require_string(question, "stem", where)
+        initial_answer = require_string(question, "initial_answer", where, nullable=True)
+        teacher_mark = require_string(question, "teacher_mark", where, nullable=True)
+        correction = require_string(question, "correction", where, nullable=True)
+        answer_status = question.get("answer_status")
+        if answer_status not in QUESTION_STATUSES:
+            raise ArchiveError(f"{where}.answer_status 无效")
+        if answer_status == "original_visible" and (initial_answer is None or not initial_answer.strip()):
+            raise ArchiveError(f"{where}: answer_status=original_visible 时 initial_answer 必须是非空文本")
+        if answer_status == "corrected_only" and (correction is None or not correction.strip()):
+            raise ArchiveError(f"{where}: answer_status=corrected_only 时 correction 必须是非空文本")
+        if answer_status == "not_answered" and initial_answer not in {None, ""}:
+            raise ArchiveError(f"{where}: answer_status=not_answered 时 initial_answer 应为 null 或空文本")
+        verdict = question.get("verdict")
+        if verdict not in VERDICTS:
+            raise ArchiveError(f"{where}.verdict 无效")
+        correct_answer = require_string(question, "correct_answer", where, nullable=True)
+        reasoning = require_string(question, "reasoning", where)
+        knowledge_points = require_string_list(question.get("knowledge_points"), f"{where}.knowledge_points")
+        error_types = require_string_list(question.get("error_types"), f"{where}.error_types")
+        confidence = question.get("confidence")
+        if confidence not in CONFIDENCE:
+            raise ArchiveError(f"{where}.confidence 无效")
+        evidence_note = require_string(question, "evidence_note", where)
+        review_required = question.get("review_required")
+        if not isinstance(review_required, bool):
+            raise ArchiveError(f"{where}.review_required 必须为布尔值")
+        questions.append(
+            {
+                "question_id": question_id,
+                "source_paths": sorted(set(normalized_sources)),
+                "locator": locator,
+                "stem": stem,
+                "initial_answer": initial_answer,
+                "teacher_mark": teacher_mark,
+                "correction": correction,
+                "answer_status": answer_status,
+                "verdict": verdict,
+                "correct_answer": correct_answer,
+                "reasoning": reasoning,
+                "knowledge_points": knowledge_points,
+                "error_types": error_types,
+                "confidence": confidence,
+                "evidence_note": evidence_note,
+                "review_required": review_required,
+            }
+        )
+
+    observations_raw = raw.get("observations")
+    if not isinstance(observations_raw, list):
+        raise ArchiveError("observations 必须是数组")
+    observations = []
+    for index, observation in enumerate(observations_raw):
+        where = f"observations[{index}]"
+        if not isinstance(observation, dict):
+            raise ArchiveError(f"{where} 必须是对象")
+        knowledge_point = require_string(observation, "knowledge_point", where)
+        finding = require_string(observation, "finding", where)
+        evidence_ids = require_string_list(observation.get("evidence_question_ids"), f"{where}.evidence_question_ids")
+        unknown_ids = sorted(set(evidence_ids) - question_ids)
+        if unknown_ids:
+            raise ArchiveError(f"{where} 引用了不存在的题目: {', '.join(unknown_ids)}")
+        strength = observation.get("strength")
+        if strength not in OBSERVATION_STRENGTH:
+            raise ArchiveError(f"{where}.strength 无效")
+        if strength == "cross_date" and len(archive_dates) < 2:
+            raise ArchiveError(f"{where}: cross_date 至少需要两个归档日期；这仍不等于已验证为独立作答")
+        suggested_next_step = require_string(observation, "suggested_next_step", where)
+        observations.append(
+            {
+                "knowledge_point": knowledge_point,
+                "finding": finding,
+                "evidence_question_ids": sorted(set(evidence_ids)),
+                "strength": strength,
+                "suggested_next_step": suggested_next_step,
+            }
+        )
+    followups = require_string_list(raw.get("followups"), "followups")
+
+    normalized = {
+        "schema_version": SCHEMA_VERSION,
+        "batch_id": batch_id,
+        "analyzed_on": analyzed_on,
+        "subject": subject,
+        "archive_dates": archive_dates,
+        "coverage_note": raw["coverage_note"],
+        "images": sorted(images, key=lambda item: item["rel_path"].casefold()),
+        "questions": questions,
+        "observations": observations,
+        "followups": followups,
+        "recorded_at": now_iso(),
+        "review_mode": "model_only",
+    }
+    # Keep backwards-compatible digests for earlier schema-v1 records that did
+    # not include the optional assignment date.
+    if "assignment_date" in raw:
+        normalized["assignment_date"] = assignment_date
+    return normalized
+
+
+def record_digest(record: dict[str, Any]) -> str:
+    # `recorded_at` is excluded so validating the same input is deterministic.
+    comparable = {key: value for key, value in record.items() if key != "recorded_at"}
+    return hashlib.sha256(json_bytes(comparable)).hexdigest()
+
+
+def persist_record(root: Path, record: dict[str, Any]) -> dict[str, Any]:
+    paths = study_paths(root)
+    record_path = paths["records"] / f"{record['batch_id']}.json"
+    digest = record_digest(record)
+    if record_path.exists():
+        existing = load_json(record_path)
+        existing_digest = record_digest(existing)
+        if existing_digest != digest:
+            raise ArchiveError(
+                f"batch_id {record['batch_id']} 已有不同内容的不可变记录；请为新分析使用新的 batch_id。"
+            )
+        database_rebuild(root)
+        return {"record_path": record_path, "record_sha256": existing_digest, "already_ingested": True}
+
+    init_database(paths["database"])
+    # A complete validated JSON snapshot is durable before its derived DB projection.
+    write_atomic(record_path, json_bytes(record))
+    try:
+        with parse_db_connection(paths["database"]) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO batches(batch_id, subject, analyzed_on, record_sha256, record_path, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (record["batch_id"], record["subject"], record["analyzed_on"], digest, str(record_path), now_iso()),
+            )
+            unique_images: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for image in record["images"]:
+                unique_images[image["image_sha256"]].append(image)
+            for image_sha, entries in unique_images.items():
+                db.execute(
+                    "INSERT INTO batch_images(batch_id, image_sha256, rel_paths_json, processing_status) VALUES (?, ?, ?, ?)",
+                    (
+                        record["batch_id"],
+                        image_sha,
+                        json.dumps(sorted(item["rel_path"] for item in entries), ensure_ascii=False),
+                        "needs_followup" if any(item["processing_status"] == "needs_followup" for item in entries) else "reviewed",
+                    ),
+                )
+            for question in record["questions"]:
+                db.execute(
+                    """INSERT INTO questions(
+                        batch_id, question_id, source_paths_json, answer_status, verdict,
+                        review_required, initial_answer, correct_answer, correction,
+                        confidence, knowledge_points_json, error_types_json, evidence_note,
+                        manual_confirmed
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                    (
+                        record["batch_id"],
+                        question["question_id"],
+                        json.dumps(question["source_paths"], ensure_ascii=False),
+                        question["answer_status"],
+                        question["verdict"],
+                        int(question["review_required"]),
+                        question["initial_answer"],
+                        question["correct_answer"],
+                        question["correction"],
+                        question["confidence"],
+                        json.dumps(question["knowledge_points"], ensure_ascii=False),
+                        json.dumps(question["error_types"], ensure_ascii=False),
+                        question["evidence_note"],
+                    ),
+                )
+            for index, observation in enumerate(record["observations"]):
+                db.execute(
+                    "INSERT INTO observations(batch_id, observation_index, knowledge_point, finding, evidence_question_ids_json, strength, suggested_next_step) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        record["batch_id"],
+                        index,
+                        observation["knowledge_point"],
+                        observation["finding"],
+                        json.dumps(observation["evidence_question_ids"], ensure_ascii=False),
+                        observation["strength"],
+                        observation["suggested_next_step"],
+                    ),
+                )
+        markdown = render_report(root)
+        report_path = paths["reports"] / "learning-report.md"
+        write_atomic(report_path, markdown.encode("utf-8"))
+    except Exception:
+        # The immutable record is retained as the source of truth and can rebuild SQLite.
+        raise
+    return {"record_path": record_path, "record_sha256": digest, "already_ingested": False}
+
+
+def fmt_md(value: Any) -> str:
+    if value is None or value == "":
+        return "—"
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", "<br>")
+
+
+def eligible_first_attempt(question: dict[str, Any]) -> bool:
+    return (
+        question.get("answer_status") == "original_visible"
+        and isinstance(question.get("initial_answer"), str)
+        and bool(question["initial_answer"].strip())
+        and question.get("verdict") in {"correct", "incorrect"}
+        and not question.get("review_required", False)
+    )
+
+
+def latest_question_entries(records: list[dict[str, Any]]) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], int]:
+    """Collapse reanalysis of the same pictured question, never new attempts."""
+    latest: dict[tuple[tuple[str, ...], str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    total = 0
+    for record in records:
+        hashes = {image["rel_path"]: image["image_sha256"] for image in record["images"]}
+        for question in record["questions"]:
+            total += 1
+            source_hashes = tuple(sorted({hashes[path] for path in question["source_paths"]}))
+            locator = question["locator"].strip() or " ".join(question["stem"].split())
+            latest[(source_hashes, locator)] = (record, question)
+    return list(latest.values()), total - len(latest)
+
+
+def render_report(root: Path) -> str:
+    root = ensure_root(root)
+    records = load_records(root)
+    lines = [
+        "# 孩子学习档案摘要",
+        "",
+        f"生成时间：{now_iso()}",
+        "",
+        "> 结论只基于已存档的模型分析。人工确认状态均为“未确认”；这里不计算掌握度百分比。题目记录可能包含整组正确题的覆盖条目，不等同于独立小题数；被排除的题组不参与初答统计。",
+        "",
+    ]
+    if not records:
+        lines.extend(["当前还没有导入分析记录。", ""])
+        return "\n".join(lines)
+
+    records.sort(key=lambda item: (item["analyzed_on"], item.get("recorded_at", ""), item["batch_id"]))
+    all_image_hashes: set[str] = set()
+    subjects = Counter()
+
+    lines.extend(
+        [
+            "## 分析批次",
+            "",
+            "| 日期 | 科目 | 图片 | 记录条目(含题组) | 初答可见 | AI初判正确 | AI初判错误 | 不确定/需复核 | 已排除 | 未作答 | 人工确认 | 处理范围 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+    )
+    for record in records:
+        questions = record["questions"]
+        visible = sum(q["answer_status"] == "original_visible" and q["initial_answer"] is not None for q in questions)
+        ai_correct = sum(eligible_first_attempt(q) and q["verdict"] == "correct" for q in questions)
+        ai_incorrect = sum(eligible_first_attempt(q) and q["verdict"] == "incorrect" for q in questions)
+        uncertain = sum(
+            q["verdict"] == "uncertain"
+            or q["answer_status"] in {"ambiguous", "corrected_only"}
+            or q["review_required"]
+            for q in questions
+        )
+        manual = sum(bool(q.get("manual_confirmed", False)) for q in questions)
+        excluded = sum(q["verdict"] == "excluded" for q in questions)
+        unanswered = sum(q["verdict"] == "not_answered" or q["answer_status"] == "not_answered" for q in questions)
+        lines.append(
+            f"| {fmt_md(record['analyzed_on'])} | {fmt_md(record['subject'])} | {len(set(x['image_sha256'] for x in record['images']))} | {len(questions)} | {visible} | {ai_correct} | {ai_incorrect} | {uncertain} | {excluded} | {unanswered} | {manual}/{len(questions)} | {fmt_md(record['coverage_note'])} |"
+        )
+        all_image_hashes.update(x["image_sha256"] for x in record["images"])
+        subjects[record["subject"]] += 1
+
+    latest_entries, reanalysis_count = latest_question_entries(records)
+    latest_questions = [question for _, question in latest_entries]
+    total_questions = len(latest_questions)
+    total_initial_visible = sum(q["answer_status"] == "original_visible" and q["initial_answer"] is not None for q in latest_questions)
+    total_ai_correct = sum(eligible_first_attempt(q) and q["verdict"] == "correct" for q in latest_questions)
+    total_ai_incorrect = sum(eligible_first_attempt(q) and q["verdict"] == "incorrect" for q in latest_questions)
+    total_uncertain = sum(q["verdict"] == "uncertain" or q["answer_status"] in {"ambiguous", "corrected_only"} or q["review_required"] for q in latest_questions)
+    total_manual = 0
+    total_excluded = sum(q["verdict"] == "excluded" for q in latest_questions)
+    total_unanswered = sum(q["verdict"] == "not_answered" or q["answer_status"] == "not_answered" for q in latest_questions)
+    lines.extend(
+        [
+            "",
+            "## 汇总",
+            "",
+            f"- 已处理批次：{len(records)}；科目：{', '.join(sorted(subjects))}",
+            f"- 图片内容数（按 SHA-256 合并）：{len(all_image_hashes)}；题目记录条目（含题组，按图片内容与题目位置合并）：{total_questions}",
+            f"- 已合并重复分析：{reanalysis_count} 条；同一照片题目被重新分析不会被当作新的独立作答。上方批次表保留历史处理量。",
+            f"- 初答可见：{total_initial_visible}；符合条件的 AI 初判：正确 {total_ai_correct} 题、错误 {total_ai_incorrect} 题。AI 初判未经人工确认，不等同于正式成绩。",
+            f"- 不确定或需要复核：{total_uncertain}；人工确认：{total_manual}/{total_questions}。",
+            f"- 已排除的记录/题组：{total_excluded}；未作答记录：{total_unanswered}。上述计数可能与“需复核”重叠，不相加作为总题量。",
+            "",
+            "初答统计仅计入 `answer_status=original_visible`、AI verdict 为 correct/incorrect 且 `review_required=false` 的题目。订正后才看得出答案、答案状态有歧义、判定不确定或被排除的题目不会计入。",
+            "",
+            "## 观察与建议",
+            "",
+        ]
+    )
+    lines.extend(
+        [
+            "- 自动合并重复分析的依据是“图片内容 SHA-256 集合 + 题目 locator”。重拍/裁切后的相同题、或题目位置写法不同，可能未被识别；反过来，相同图片里同 locator 的题也可能被合并。报告中的合并只供整理参考，纵向判断仍需核对题干和独立作答日期。",
+            "",
+        ]
+    )
+    any_observations = False
+    for record in records:
+        for observation in record["observations"]:
+            any_observations = True
+            evidence = ", ".join(observation["evidence_question_ids"]) or "未关联题目"
+            lines.append(
+                f"- **{fmt_md(observation['knowledge_point'])}**（{observation['strength']}）：{fmt_md(observation['finding'])} 证据：{fmt_md(evidence)}。建议：{fmt_md(observation['suggested_next_step'])}"
+            )
+    if not any_observations:
+        lines.append("当前没有足够的已存档观察结论。")
+    lines.extend(
+        [
+            "",
+            "`cross_date` 仅表示材料归档日期跨日，不证明题目是新编、独立完成或可直接比较；任何长期掌握判断都要人工核对题目内容和作答情境。",
+        ]
+    )
+    lines.append("")
+
+    lines.extend(["## 题目记录", "", "| 批次 | 科目 | 题目 | 题干 | 初次作答 | 批注 | 订正 | AI初判 | 状态/置信度 | 知识点 | 错因 | 证据 | 人工确认 |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"])
+    for record, question in latest_entries:
+            answer_label = question["answer_status"]
+            if question["answer_status"] == "original_visible":
+                answer_label = "初答可见"
+            elif question["answer_status"] == "corrected_only":
+                answer_label = "仅订正可见"
+            elif question["answer_status"] == "ambiguous":
+                answer_label = "原答有歧义"
+            elif question["answer_status"] == "not_answered":
+                answer_label = "未作答"
+            source = ", ".join(
+                f"[{fmt_md(source_path)}](<{(root / Path(*source_path.split('/'))).as_posix()}>)"
+                for source_path in question["source_paths"]
+            )
+            lines.append(
+                "| {batch} | {subject} | {locator} | {stem} | {initial} | {teacher} | {correction} | {verdict} | {answer_status} / {confidence} | {knowledge} | {errors} | {evidence} ({source}) | 否 |".format(
+                    batch=fmt_md(record["batch_id"]),
+                    subject=fmt_md(record["subject"]),
+                    locator=fmt_md(question["locator"]),
+                    stem=fmt_md(question["stem"]),
+                    initial=fmt_md(question["initial_answer"]),
+                    teacher=fmt_md(question["teacher_mark"]),
+                    correction=fmt_md(question["correction"]),
+                    verdict=fmt_md(question["verdict"]),
+                    answer_status=fmt_md(answer_label),
+                    confidence=fmt_md(question["confidence"]),
+                    knowledge=fmt_md(", ".join(question["knowledge_points"])),
+                    errors=fmt_md(", ".join(question["error_types"])),
+                    evidence=fmt_md(question["evidence_note"]),
+                    source=source,
+                )
+            )
+    lines.append("")
+
+    lines.extend(["## 答案与解析明细", ""])
+    for record, question in latest_entries:
+        lines.extend(
+            [
+                f"### {fmt_md(record['subject'])} · {fmt_md(question['locator'])}（{fmt_md(record['batch_id'])}/{fmt_md(question['question_id'])}）",
+                "",
+                f"- 题干：{fmt_md(question['stem'])}",
+                f"- 学生初答：{fmt_md(question['initial_answer'])}",
+                f"- 教师批注：{fmt_md(question['teacher_mark'])}",
+                f"- 可见订正：{fmt_md(question['correction'])}",
+                f"- 独立核对答案：{fmt_md(question['correct_answer'])}",
+                f"- AI 判定与解析：{fmt_md(question['verdict'])}；{fmt_md(question['reasoning'])}",
+                f"- 证据/不确定处：{fmt_md(question['evidence_note'])}",
+                "- 原图：" + "；".join(
+                    f"[{fmt_md(source_path)}](<{(root / Path(*source_path.split('/'))).as_posix()}>)"
+                    for source_path in question["source_paths"]
+                ),
+                "",
+            ]
+        )
+
+    followups = [(record["batch_id"], followup) for record in records for followup in record["followups"]]
+    lines.extend(["## 待核对与后续", ""])
+    if followups:
+        lines.extend(f"- [{batch}] {fmt_md(text)}" for batch, text in followups)
+    else:
+        lines.append("当前没有另列待核对事项。")
+    lines.extend(["", "## 复习记录", "", "暂无独立复习事件记录；不会把建议练习或生成题当作已完成成绩。", ""])
+    return "\n".join(lines)
+
+
+def database_rebuild(root: Path) -> dict[str, int]:
+    root = ensure_root(root)
+    paths = study_paths(root)
+    records = [normalize_and_validate_record(root, record, verify_files=False) for record in load_records(root)]
+    init_database(paths["database"])
+    with parse_db_connection(paths["database"]) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM batches")
+        for record in records:
+            record_path = paths["records"] / f"{record['batch_id']}.json"
+            digest = record_digest(record)
+            db.execute(
+                "INSERT INTO batches(batch_id, subject, analyzed_on, record_sha256, record_path, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (record["batch_id"], record["subject"], record["analyzed_on"], digest, str(record_path), now_iso()),
+            )
+            by_sha: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for image in record["images"]:
+                by_sha[image["image_sha256"]].append(image)
+            for sha, rows in by_sha.items():
+                db.execute(
+                    "INSERT INTO batch_images(batch_id, image_sha256, rel_paths_json, processing_status) VALUES (?, ?, ?, ?)",
+                    (record["batch_id"], sha, json.dumps([row["rel_path"] for row in rows], ensure_ascii=False), "needs_followup" if any(row["processing_status"] == "needs_followup" for row in rows) else "reviewed"),
+                )
+            for question in record["questions"]:
+                db.execute(
+                    """INSERT INTO questions(batch_id, question_id, source_paths_json, answer_status, verdict,
+                    review_required, initial_answer, correct_answer, correction, confidence, knowledge_points_json,
+                    error_types_json, evidence_note, manual_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                    (record["batch_id"], question["question_id"], json.dumps(question["source_paths"], ensure_ascii=False), question["answer_status"], question["verdict"], int(question["review_required"]), question["initial_answer"], question["correct_answer"], question["correction"], question["confidence"], json.dumps(question["knowledge_points"], ensure_ascii=False), json.dumps(question["error_types"], ensure_ascii=False), question["evidence_note"]),
+                )
+            for index, observation in enumerate(record["observations"]):
+                db.execute(
+                    "INSERT INTO observations(batch_id, observation_index, knowledge_point, finding, evidence_question_ids_json, strength, suggested_next_step) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (record["batch_id"], index, observation["knowledge_point"], observation["finding"], json.dumps(observation["evidence_question_ids"], ensure_ascii=False), observation["strength"], observation["suggested_next_step"]),
+                )
+    report_path = paths["reports"] / "learning-report.md"
+    write_atomic(report_path, render_report(root).encode("utf-8"))
+    return {"batches": len(records), "questions": sum(len(record["questions"]) for record in records)}
+
+
+def output_json(value: Any) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    result = scan_archive(root)
+    if args.subject:
+        result["images"] = [item for item in result["images"] if args.subject in item["subjects"]]
+    if args.date:
+        chosen_date = validate_iso_date(args.date, "--date")
+        result["images"] = [item for item in result["images"] if chosen_date in item["archive_dates"]]
+    if args.json:
+        output_json(result)
+    else:
+        print(f"已扫描 {result['discovered_paths']} 张照片路径，识别出 {result['unique_images']} 份不同图片内容。")
+        print(f"已记录 {result['missing_paths']} 条已失联的历史路径。原图未移动、复制或修改。")
+        for item in result["images"]:
+            print(f"{item['image_id']}  {'、'.join(item['subjects'])}  {'、'.join(item['archive_dates'])}  {'; '.join(item['rel_paths'])}")
+    return 0
+
+
+def filtered_items(items: Iterable[dict[str, Any]], subject: str | None, selected_date: str | None) -> list[dict[str, Any]]:
+    output = []
+    for item in items:
+        if subject and subject not in item.get("subjects", [item.get("subject")]):
+            continue
+        if selected_date and selected_date not in item.get("archive_dates", []):
+            continue
+        output.append(item)
+    return output
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    paths = study_paths(root)
+    manifest = read_manifest(paths["manifest"])
+    indexed = indexed_images(root)
+    present = [item for item in indexed.values() if item["rel_paths"]]
+    new = [item for item in present if item["state"] == "new"]
+    followup = [item for item in present if item["state"] == "needs_followup"]
+    records = load_records(root)
+    value = {
+        "root": str(root),
+        "unique_images": len(present),
+        "new_images": len(new),
+        "needs_followup_images": len(followup),
+        "analyzed_batches": len(records),
+        "missing_paths": sum(len(item["missing_paths"]) for item in indexed.values()),
+        "manifest_updated_at": manifest.get("updated_at"),
+        "database": str(paths["database"]),
+        "record_dir": str(paths["records"]),
+        "report": str(paths["reports"] / "learning-report.md"),
+    }
+    if args.json:
+        output_json(value)
+    else:
+        print(f"照片内容：{value['unique_images']} 份；新照片待处理：{value['new_images']} 份；待核对：{value['needs_followup_images']} 份")
+        print(f"已存分析批次：{value['analyzed_batches']}；失联历史路径：{value['missing_paths']}")
+        print(f"档案目录：{paths['base']}")
+    return 0
+
+
+def cmd_pending(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    indexed = indexed_images(root)
+    items = [item for item in indexed.values() if item["rel_paths"] and item["state"] in {"new", "needs_followup"}]
+    if args.subject:
+        items = [item for item in items if args.subject in item["subjects"]]
+    if args.date:
+        selected_date = validate_iso_date(args.date, "--date")
+        items = [item for item in items if selected_date in item["archive_dates"]]
+    items.sort(key=lambda item: (item["archive_dates"], item["subjects"], item["rel_paths"]))
+    if args.json:
+        output_json({"pending_images": len(items), "images": items})
+    else:
+        if not items:
+            print("没有新增或待核对照片。")
+        for item in items:
+            print(f"{item['state']}  {item['image_id']}  {'; '.join(item['rel_paths'])}")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    raw = load_json(Path(args.file).expanduser().resolve())
+    record = normalize_and_validate_record(root, raw)
+    print(f"档案有效：{record['batch_id']}；{len(record['images'])} 个图片路径；{len(record['questions'])} 道题。")
+    return 0
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    raw = load_json(Path(args.file).expanduser().resolve())
+    record = normalize_and_validate_record(root, raw)
+    result = persist_record(root, record)
+    print(("已存在相同批次，未重复写入" if result["already_ingested"] else "已保存模型分析记录") + f"：{result['record_path']}")
+    print(f"报告已更新：{study_paths(root)['reports'] / 'learning-report.md'}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    text = render_report(root)
+    output_path = Path(args.output).expanduser() if args.output else study_paths(root)["reports"] / "learning-report.md"
+    if not output_path.is_absolute():
+        output_path = root / output_path
+    write_atomic(output_path, text.encode("utf-8"))
+    print(f"学习报告已生成：{output_path.resolve()}")
+    return 0
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    result = database_rebuild(root)
+    print(f"已从不可变分析记录重建索引：{result['batches']} 个批次，{result['questions']} 道题。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="孩子本地学习档案：扫描照片、验证和保存大模型分析；此工具不自动识图或批改。"
+    )
+    parser.add_argument("--root", default=str(Path(__file__).resolve().parents[3]), help="照片根目录")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    scan = subparsers.add_parser("scan", help="只读扫描科目/日期目录并更新 manifest")
+    scan.add_argument("--subject")
+    scan.add_argument("--date", help="YYYY-MM-DD")
+    scan.add_argument("--json", action="store_true")
+    scan.set_defaults(func=cmd_scan)
+
+    status = subparsers.add_parser("status", help="显示档案队列状态")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(func=cmd_status)
+
+    pending = subparsers.add_parser("pending", help="列出新增与待核对照片路径")
+    pending.add_argument("--subject")
+    pending.add_argument("--date", help="YYYY-MM-DD")
+    pending.add_argument("--json", action="store_true")
+    pending.set_defaults(func=cmd_pending)
+
+    validate = subparsers.add_parser("validate", help="校验一份大模型分析 JSON")
+    validate.add_argument("file")
+    validate.set_defaults(func=cmd_validate)
+
+    ingest = subparsers.add_parser("ingest", help="验证并不可变地保存分析 JSON")
+    ingest.add_argument("file")
+    ingest.set_defaults(func=cmd_ingest)
+
+    report = subparsers.add_parser("report", help="从已存档模型分析生成 Markdown 摘要")
+    report.add_argument("--output")
+    report.set_defaults(func=cmd_report)
+
+    rebuild = subparsers.add_parser("rebuild", help="从 manifest 和不可变记录重建 SQLite 投影")
+    rebuild.set_defaults(func=cmd_rebuild)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ArchiveError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    except (OSError, sqlite3.Error) as exc:
+        print(f"存储错误：{exc}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

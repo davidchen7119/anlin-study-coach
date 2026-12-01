@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+
+MODULE_PATH = Path(__file__).with_name("archive.py")
+SPEC = importlib.util.spec_from_file_location("child_archive", MODULE_PATH)
+archive = importlib.util.module_from_spec(SPEC)
+assert SPEC and SPEC.loader
+SPEC.loader.exec_module(archive)
+
+
+def minimal_record(root: Path, batch_id: str = "math-2026-06-01") -> dict:
+    image = root / "数学" / "20260601" / "page.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"fake-jpeg-content")
+    return {
+        "schema_version": 1,
+        "batch_id": batch_id,
+        "analyzed_on": "2026-06-02",
+        "subject": "数学",
+        "archive_dates": ["2026-06-01"],
+        "coverage_note": "一页作业",
+        "images": [
+            {"rel_path": "数学/20260601/page.jpg", "processing_status": "reviewed", "note": "清晰"}
+        ],
+        "questions": [
+            {
+                "question_id": "q1",
+                "source_paths": ["数学/20260601/page.jpg"],
+                "locator": "第1题",
+                "stem": "分数计算",
+                "initial_answer": "1/2",
+                "teacher_mark": None,
+                "correction": None,
+                "answer_status": "original_visible",
+                "verdict": "uncertain",
+                "correct_answer": "1/2",
+                "reasoning": "图像中的符号不够清晰",
+                "knowledge_points": ["分数运算"],
+                "error_types": [],
+                "confidence": "low",
+                "evidence_note": "运算符有歧义",
+                "review_required": True,
+            }
+        ],
+        "observations": [],
+        "followups": [],
+    }
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_repeated_scan_and_ingest_are_idempotent(self) -> None:
+        record = minimal_record(self.root)
+        first_scan = archive.scan_archive(self.root)
+        second_scan = archive.scan_archive(self.root)
+        self.assertEqual(first_scan["unique_images"], 1)
+        self.assertEqual(second_scan["unique_images"], 1)
+
+        normalized = archive.normalize_and_validate_record(self.root, record)
+        first_ingest = archive.persist_record(self.root, normalized)
+        second_ingest = archive.persist_record(self.root, normalized)
+        self.assertFalse(first_ingest["already_ingested"])
+        self.assertTrue(second_ingest["already_ingested"])
+        self.assertEqual(len(archive.load_records(self.root)), 1)
+
+    def test_identical_content_aliases_are_grouped(self) -> None:
+        minimal_record(self.root)
+        alias = self.root / "数学" / "20260601" / "copy.jpg"
+        alias.write_bytes((self.root / "数学" / "20260601" / "page.jpg").read_bytes())
+        result = archive.scan_archive(self.root)
+        self.assertEqual(result["discovered_paths"], 2)
+        self.assertEqual(result["unique_images"], 1)
+        self.assertEqual(result["duplicate_content_paths"], 1)
+        self.assertEqual(len(result["images"][0]["rel_paths"]), 2)
+
+    def test_replacement_gets_new_hash_and_old_path_becomes_missing(self) -> None:
+        minimal_record(self.root)
+        before = archive.scan_archive(self.root)
+        old_sha = before["images"][0]["image_sha256"]
+        original = self.root / "数学" / "20260601" / "page.jpg"
+        original.write_bytes(b"replacement-content")
+        after = archive.scan_archive(self.root)
+        new_sha = archive.archive_date_from_folder("20260601")
+        self.assertNotEqual(old_sha, after["images"][0]["image_sha256"])
+        self.assertEqual(after["missing_paths"], 1)
+        self.assertEqual(new_sha, "2026-06-01")
+
+    def test_missing_image_is_detected_after_move(self) -> None:
+        minimal_record(self.root)
+        archive.scan_archive(self.root)
+        original = self.root / "数学" / "20260601" / "page.jpg"
+        original.unlink()
+        next_scan = archive.scan_archive(self.root)
+        self.assertEqual(next_scan["unique_images"], 0)
+        self.assertEqual(next_scan["missing_paths"], 1)
+        status = archive.indexed_images(self.root)
+        item = next(iter(status.values()))
+        self.assertEqual(item["missing_paths"], ["数学/20260601/page.jpg"])
+
+    def test_validation_failure_does_not_create_archive_records(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0]["source_paths"] = ["数学/20260601/other.jpg"]
+        with self.assertRaises(archive.ArchiveError):
+            archive.normalize_and_validate_record(self.root, record)
+        self.assertFalse((self.root / ".study" / "records").exists())
+        self.assertFalse((self.root / ".study" / "learning.db").exists())
+
+    def test_uncertain_answer_is_not_counted_as_initial_correct_or_incorrect(self) -> None:
+        record = minimal_record(self.root)
+        normalized = archive.normalize_and_validate_record(self.root, record)
+        archive.persist_record(self.root, normalized)
+        report = archive.render_report(self.root)
+        self.assertIn("AI 初判：正确 0 题、错误 0 题", report)
+        self.assertIn("不确定或需要复核：1", report)
+        self.assertIn("人工确认：0/1", report)
+        self.assertNotIn("100%", report)
+
+    def test_changed_batch_content_is_refused(self) -> None:
+        record = minimal_record(self.root)
+        normalized = archive.normalize_and_validate_record(self.root, record)
+        archive.persist_record(self.root, normalized)
+        changed = json.loads(json.dumps(record))
+        changed["coverage_note"] = "内容发生变化"
+        changed_normalized = archive.normalize_and_validate_record(self.root, changed)
+        with self.assertRaises(archive.ArchiveError):
+            archive.persist_record(self.root, changed_normalized)
+
+    def test_rebuild_preserves_history_when_original_disappears(self) -> None:
+        record = minimal_record(self.root)
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record))
+        (self.root / "数学" / "20260601" / "page.jpg").unlink()
+        (self.root / ".study" / "learning.db").unlink()
+        result = archive.database_rebuild(self.root)
+        self.assertEqual(result, {"batches": 1, "questions": 1})
+
+    def test_later_review_can_resolve_followup_queue(self) -> None:
+        record = minimal_record(self.root)
+        archive.scan_archive(self.root)
+        record["images"][0]["processing_status"] = "needs_followup"
+        first = archive.normalize_and_validate_record(self.root, record)
+        archive.persist_record(self.root, first)
+        indexed = archive.indexed_images(self.root)
+        self.assertEqual(next(iter(indexed.values()))["state"], "needs_followup")
+        record["batch_id"] = "math-2026-06-02-followup"
+        record["analyzed_on"] = "2026-06-03"
+        record["images"][0]["processing_status"] = "reviewed"
+        second = archive.normalize_and_validate_record(self.root, record)
+        archive.persist_record(self.root, second)
+        indexed = archive.indexed_images(self.root)
+        self.assertEqual(next(iter(indexed.values()))["state"], "reviewed")
+
+    def test_reanalysis_is_not_counted_as_a_new_independent_attempt(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0]["verdict"] = "incorrect"
+        record["questions"][0]["review_required"] = False
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record))
+        record["batch_id"] = "math-2026-06-02-recheck"
+        record["questions"][0]["verdict"] = "correct"
+        record["analyzed_on"] = "2026-06-03"
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record))
+        report = archive.render_report(self.root)
+        self.assertIn("题目记录条目（含题组，按图片内容与题目位置合并）：1", report)
+        self.assertIn("已合并重复分析：1 条", report)
+        self.assertIn("AI 初判：正确 1 题、错误 0 题", report)
+
+    def test_inconsistent_answer_status_is_rejected(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0]["answer_status"] = "original_visible"
+        record["questions"][0]["initial_answer"] = None
+        with self.assertRaises(archive.ArchiveError):
+            archive.normalize_and_validate_record(self.root, record)
+
+    def test_cross_date_observation_requires_multiple_archive_dates(self) -> None:
+        record = minimal_record(self.root)
+        record["observations"] = [{
+            "knowledge_point": "分数运算",
+            "finding": "待验证",
+            "evidence_question_ids": ["q1"],
+            "strength": "cross_date",
+            "suggested_next_step": "隔日复测",
+        }]
+        with self.assertRaises(archive.ArchiveError):
+            archive.normalize_and_validate_record(self.root, record)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
