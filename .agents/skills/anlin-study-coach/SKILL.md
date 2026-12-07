@@ -1,18 +1,16 @@
 ---
 name: anlin-study-coach
-description: Read, correct, diagnose, and track a student's (currently Grade 6, extensible to middle school and all subjects) homework photos stored in subject/date folders; use when processing new homework, reviewing accumulated mistakes, stage summaries, exam revision plans, or drafting practice composition briefs (组卷指导意见, brief-only — never generating actual practice questions) for this learner. Activate this skill whenever the parent mentions processing homework photos, reviewing mistakes, mastery trends, or planning targeted practice / composition briefs for this learner.
+description: 作业照片独立批改、长期学习档案、强制 HTML 多维学习看板与《组卷指导意见》（仅方案、严禁出题，支持小学六年级并平滑扩展至初中全学科）。检查前先确认科目，空白题统一判定为错题与不会做，组卷前只列疑问错题并强制展示 L1–L4 难度对照表。Use when processing homework photos, reviewing mistakes, tracking mastery trends, generating learning dashboards, or drafting practice composition briefs.
+description_zh: 作业照片独立批改、长期学习档案、强制 HTML 多维学习看板与《组卷指导意见》（仅方案、严禁出题，支持升初中全学科扩展）。检查前先确认科目，空白题判定为错题与不会做，组卷前仅列疑问错题并强制展示 L1–L4 难度对照表。
 metadata:
-  short-description: 作业批改与长期学习档案
-inputs:
-  - name: homework_root
-    description: "作业照片归档的根目录，按“科目/日期(YYYYMMDD)/图片”结构组织。不同设备上路径可能不同，必要时让家长确认。"
-    type: path
-    default: "E:\\安琳作业照片"
-id: anlin-study-coach
-display_name: "anlin-study-coach"
+  short-description: 作业批改、多维看板与 L1–L4 组卷指导意见（不出题）
 ---
 
 # 安琳学习顾问
+
+## Inputs
+
+- `homework_root`（path，默认 `E:\安琳作业照片`）：作业照片归档的根目录，按 `科目/日期(YYYYMMDD)/图片` 结构组织。不同设备上路径可能不同，必要时先向家长确认；升入初中新增科目文件夹后自动识别。
 
 ## Overview
 

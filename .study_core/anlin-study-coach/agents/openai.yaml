@@ -1,4 +1,4 @@
 interface:
-  display_name: "孩子学习顾问"
-  short_description: "批改作业并积累学习档案"
-  default_prompt: "处理这个学习档案中新加入的作业照片。"
+  display_name: "安琳学习顾问"
+  short_description: "作业批改、强制多维学习看板与 L1–L4 组卷指导意见（不出题，支持升初中全学科扩展）"
+  default_prompt: "先确认本次要检查哪些科目，再处理学习档案中新加入的作业照片并输出 HTML 多维学习看板。"
