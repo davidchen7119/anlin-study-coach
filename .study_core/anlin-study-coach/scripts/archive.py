@@ -508,6 +508,8 @@ def normalize_and_validate_record(root: Path, raw: Any, verify_files: bool = Tru
         verdict = question.get("verdict")
         if verdict not in VERDICTS:
             raise ArchiveError(f"{where}.verdict 无效")
+        if answer_status == "not_answered" and verdict == "correct":
+            raise ArchiveError(f"{where}: 空白未作答题目不能判定为 correct，应判定为 incorrect（未作答/不会做）")
         correct_answer = require_string(question, "correct_answer", where, nullable=True)
         reasoning = require_string(question, "reasoning", where)
         knowledge_points = require_string_list(question.get("knowledge_points"), f"{where}.knowledge_points")
@@ -688,13 +690,21 @@ def fmt_md(value: Any) -> str:
 
 
 def eligible_first_attempt(question: dict[str, Any]) -> bool:
-    return (
+    if question.get("review_required", False):
+        return False
+    if (
         question.get("answer_status") == "original_visible"
         and isinstance(question.get("initial_answer"), str)
         and bool(question["initial_answer"].strip())
         and question.get("verdict") in {"correct", "incorrect"}
-        and not question.get("review_required", False)
-    )
+    ):
+        return True
+    if (
+        question.get("answer_status") == "not_answered"
+        and question.get("verdict") in {"incorrect", "not_answered"}
+    ):
+        return True
+    return False
 
 
 def latest_question_entries(records: list[dict[str, Any]]) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], int]:
@@ -734,7 +744,7 @@ def render_report(root: Path) -> str:
         [
             "## 分析批次",
             "",
-            "| 日期 | 科目 | 图片 | 记录条目(含题组) | 初答可见 | AI初判正确 | AI初判错误 | 不确定/需复核 | 已排除 | 未作答 | 人工确认 | 处理范围 |",
+            "| 日期 | 科目 | 图片 | 记录条目(含题组) | 初答可见 | AI初判正确 | AI初判错误 | 不确定/需复核 | 已排除 | 空白未作答(计错) | 人工确认 | 处理范围 |",
             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
@@ -742,7 +752,7 @@ def render_report(root: Path) -> str:
         questions = record["questions"]
         visible = sum(q["answer_status"] == "original_visible" and q["initial_answer"] is not None for q in questions)
         ai_correct = sum(eligible_first_attempt(q) and q["verdict"] == "correct" for q in questions)
-        ai_incorrect = sum(eligible_first_attempt(q) and q["verdict"] == "incorrect" for q in questions)
+        ai_incorrect = sum(eligible_first_attempt(q) and q["verdict"] in {"incorrect", "not_answered"} for q in questions)
         uncertain = sum(
             q["verdict"] == "uncertain"
             or q["answer_status"] in {"ambiguous", "corrected_only"}
@@ -751,7 +761,11 @@ def render_report(root: Path) -> str:
         )
         manual = sum(bool(q.get("manual_confirmed", False)) for q in questions)
         excluded = sum(q["verdict"] == "excluded" for q in questions)
-        unanswered = sum(q["verdict"] == "not_answered" or q["answer_status"] == "not_answered" for q in questions)
+        unanswered = sum(
+            (q["verdict"] == "not_answered" or q["answer_status"] == "not_answered")
+            and q["verdict"] != "excluded"
+            for q in questions
+        )
         lines.append(
             f"| {fmt_md(record['analyzed_on'])} | {fmt_md(record['subject'])} | {len(set(x['image_sha256'] for x in record['images']))} | {len(questions)} | {visible} | {ai_correct} | {ai_incorrect} | {uncertain} | {excluded} | {unanswered} | {manual}/{len(questions)} | {fmt_md(record['coverage_note'])} |"
         )
@@ -763,11 +777,15 @@ def render_report(root: Path) -> str:
     total_questions = len(latest_questions)
     total_initial_visible = sum(q["answer_status"] == "original_visible" and q["initial_answer"] is not None for q in latest_questions)
     total_ai_correct = sum(eligible_first_attempt(q) and q["verdict"] == "correct" for q in latest_questions)
-    total_ai_incorrect = sum(eligible_first_attempt(q) and q["verdict"] == "incorrect" for q in latest_questions)
+    total_ai_incorrect = sum(eligible_first_attempt(q) and q["verdict"] in {"incorrect", "not_answered"} for q in latest_questions)
     total_uncertain = sum(q["verdict"] == "uncertain" or q["answer_status"] in {"ambiguous", "corrected_only"} or q["review_required"] for q in latest_questions)
     total_manual = 0
     total_excluded = sum(q["verdict"] == "excluded" for q in latest_questions)
-    total_unanswered = sum(q["verdict"] == "not_answered" or q["answer_status"] == "not_answered" for q in latest_questions)
+    total_unanswered = sum(
+        (q["verdict"] == "not_answered" or q["answer_status"] == "not_answered")
+        and q["verdict"] != "excluded"
+        for q in latest_questions
+    )
     lines.extend(
         [
             "",
@@ -778,9 +796,9 @@ def render_report(root: Path) -> str:
             f"- 已合并重复分析：{reanalysis_count} 条；同一照片题目被重新分析不会被当作新的独立作答。上方批次表保留历史处理量。",
             f"- 初答可见：{total_initial_visible}；符合条件的 AI 初判：正确 {total_ai_correct} 题、错误 {total_ai_incorrect} 题。AI 初判未经人工确认，不等同于正式成绩。",
             f"- 不确定或需要复核：{total_uncertain}；人工确认：{total_manual}/{total_questions}。",
-            f"- 已排除的记录/题组：{total_excluded}；未作答记录：{total_unanswered}。上述计数可能与“需复核”重叠，不相加作为总题量。",
+            f"- 已排除的记录/题组：{total_excluded}；空白未作答（已计入错题/不会做）：{total_unanswered}。上述计数可能与“AI初判错误”或“需复核”重叠，不相加作为总题量。",
             "",
-            "初答统计仅计入 `answer_status=original_visible`、AI verdict 为 correct/incorrect 且 `review_required=false` 的题目。订正后才看得出答案、答案状态有歧义、判定不确定或被排除的题目不会计入。",
+            "初答统计计入 `answer_status=original_visible`（AI verdict 为 correct/incorrect）及空白未作答 `answer_status=not_answered`（统一按不会做计入错题）且 `review_required=false` 的题目。订正后才看得出答案、答案状态有歧义、判定不确定或被排除的题目不会计入。",
             "",
             "## 观察与建议",
             "",
@@ -820,7 +838,7 @@ def render_report(root: Path) -> str:
             elif question["answer_status"] == "ambiguous":
                 answer_label = "原答有歧义"
             elif question["answer_status"] == "not_answered":
-                answer_label = "未作答"
+                answer_label = "未作答(已排除)" if question["verdict"] == "excluded" else "空白未作答(计错)"
             source = ", ".join(
                 f"[{fmt_md(source_path)}](<{(root / Path(*source_path.split('/'))).as_posix()}>)"
                 for source_path in question["source_paths"]

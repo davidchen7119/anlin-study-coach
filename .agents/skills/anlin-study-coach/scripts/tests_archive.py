@@ -194,6 +194,58 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(archive.ArchiveError):
             archive.normalize_and_validate_record(self.root, record)
 
+    def test_blank_question_counts_as_incorrect(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0].update(
+            {
+                "initial_answer": None,
+                "answer_status": "not_answered",
+                "verdict": "incorrect",
+                "error_types": ["未作答/不会做"],
+                "reasoning": "答题区完全空白，按错题/不会做处理",
+                "confidence": "high",
+                "evidence_note": "答题区无笔迹",
+                "review_required": False,
+            }
+        )
+        normalized = archive.normalize_and_validate_record(self.root, record)
+        archive.persist_record(self.root, normalized)
+        report = archive.render_report(self.root)
+        self.assertIn("AI 初判：正确 0 题、错误 1 题", report)
+        self.assertIn("空白未作答（已计入错题/不会做）：1", report)
+        self.assertIn("空白未作答(计错)", report)
+
+    def test_legacy_not_answered_verdict_is_compatible_and_counts_as_incorrect(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0].update(
+            {
+                "initial_answer": None,
+                "answer_status": "not_answered",
+                "verdict": "not_answered",
+                "error_types": [],
+                "confidence": "high",
+                "review_required": False,
+            }
+        )
+        normalized = archive.normalize_and_validate_record(self.root, record)
+        archive.persist_record(self.root, normalized)
+        report = archive.render_report(self.root)
+        self.assertIn("AI 初判：正确 0 题、错误 1 题", report)
+        self.assertIn("空白未作答（已计入错题/不会做）：1", report)
+
+    def test_blank_question_cannot_be_marked_correct(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0].update(
+            {
+                "initial_answer": None,
+                "answer_status": "not_answered",
+                "verdict": "correct",
+                "review_required": False,
+            }
+        )
+        with self.assertRaises(archive.ArchiveError):
+            archive.normalize_and_validate_record(self.root, record)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

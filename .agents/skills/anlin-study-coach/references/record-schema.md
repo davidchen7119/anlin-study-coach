@@ -6,7 +6,7 @@ One file represents one subject and one coherent assignment batch. Keep `batch_i
 
 `answer_status`: `original_visible`, `corrected_only`, `ambiguous`, or `not_answered`.
 
-`verdict`: `correct`, `incorrect`, `uncertain`, `not_answered`, or `excluded`.
+`verdict`: `correct`, `incorrect`, `uncertain`, `not_answered` (legacy compatibility only — do not use for new blank questions), or `excluded`.
 
 `confidence`: `high`, `medium`, or `low`.
 
@@ -14,7 +14,9 @@ One file represents one subject and one coherent assignment batch. Keep `batch_i
 
 Use JSON `null` for unknown answers. Do not infer an initial answer from a correction. Every question must reference one or more paths listed in the same batch's images; every evidence question ID must exist in the batch. Merge repeated views of the same question through `source_paths` and one question ID rather than counting it twice.
 
-This v1 record stores AI-reviewed results, not human confirmation. Reports must state this distinction. Only unambiguous original answers may contribute to initial-answer statistics. Exclude corrected-only, ambiguous, uncertain, review-required, not-answered, and excluded items from that denominator. Do not express these small photo samples as a mastery percentage.
+Blank-question rule: when a homework question's answer area is genuinely blank (not explicitly crossed out or exempted by the teacher, which uses `verdict="excluded"`), set `answer_status="not_answered"`, `initial_answer=null`, `verdict="incorrect"`, include `"未作答/不会做"` in `error_types`, and set `review_required=false`. Blank questions are treated as mistakes and unable-to-solve items.
+
+This v1 record stores AI-reviewed results, not human confirmation. Reports must state this distinction. Unambiguous original answers (`answer_status="original_visible"`) and clearly blank questions (`answer_status="not_answered"`, judged as `verdict="incorrect"` / unable to solve) both contribute to initial-answer statistics. Exclude corrected-only, ambiguous, uncertain, review-required, and excluded items from that denominator. Do not express these small photo samples as a mastery percentage.
 
 Required top-level fields: schema_version (1), batch_id, analyzed_on (ISO date), subject, archive_dates (array of ISO dates), coverage_note, images (array), questions (array), observations (array), followups (array of strings). Optional: assignment_date (ISO date or null).
 
