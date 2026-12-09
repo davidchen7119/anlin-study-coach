@@ -449,6 +449,84 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(summary["active_mistakes_by_kp"]), 1)
         self.assertEqual(summary["active_mistakes_by_kp"][0]["knowledge_point"], "单位1应用题")
 
+    def test_tiered_dynamic_mastery_recency_and_difficulty_ladder(self) -> None:
+        # 1. Early errors at L1/L2, then 3 consecutive L2 passes => L2 mastered (flipped to 趋向掌握!)
+        res_flipped = archive.classify_tiered_mastery(
+            [
+                {"val": 0, "difficulty_level": "L1"},
+                {"val": 0, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+            ]
+        )
+        self.assertEqual(res_flipped["candidate_trend"], "趋向掌握")
+        self.assertEqual(res_flipped["highest_mastered_tier"], "L2")
+        self.assertIsNone(res_flipped["blocking_tier"])
+        self.assertTrue(res_flipped["exclude_as_fully_mastered"])
+
+        # 2. Only L1 mastered (no L2 attempts yet) => NOT excluded as fully mastered!
+        res_l1_only = archive.classify_tiered_mastery(
+            [
+                {"val": 1, "difficulty_level": "L1"},
+                {"val": 1, "difficulty_level": "L1"},
+                {"val": 1, "difficulty_level": "L1"},
+            ]
+        )
+        self.assertEqual(res_l1_only["highest_mastered_tier"], "L1")
+        self.assertFalse(res_l1_only["exclude_as_fully_mastered"])
+        self.assertIn("L2", res_l1_only["tier_mastery"])
+
+        # 3. L1 mastered, but stuck on L2 => 仍在波动, blocking_tier = L2
+        res_stuck_l2 = archive.classify_tiered_mastery(
+            [
+                {"val": 1, "difficulty_level": "L1"},
+                {"val": 1, "difficulty_level": "L1"},
+                {"val": 1, "difficulty_level": "L1"},
+                {"val": 0, "difficulty_level": "L2"},
+                {"val": 0, "difficulty_level": "L2"},
+            ]
+        )
+        self.assertEqual(res_stuck_l2["candidate_trend"], "仍在波动")
+        self.assertEqual(res_stuck_l2["highest_mastered_tier"], "L1")
+        self.assertEqual(res_stuck_l2["blocking_tier"], "L2")
+        self.assertFalse(res_stuck_l2["exclude_as_fully_mastered"])
+
+        # 4. L2 mastered, then difficulty steps up to L3 and misses => NOT false relapse! L2 still mastered, L3 advancing
+        res_l3_ceiling = archive.classify_tiered_mastery(
+            [
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 0, "difficulty_level": "L3"},
+            ]
+        )
+        self.assertEqual(res_l3_ceiling["candidate_trend"], "趋向掌握")
+        self.assertEqual(res_l3_ceiling["highest_mastered_tier"], "L2")
+        self.assertEqual(res_l3_ceiling["blocking_tier"], "L3")
+        self.assertIsNone(res_l3_ceiling["relapsed_tier"])
+        self.assertTrue(res_l3_ceiling["exclude_as_fully_mastered"])
+
+        # 5. L2 mastered, then slips on L2 => TRUE relapse (新近反复) while L1 stays solid!
+        res_l2_relapse = archive.classify_tiered_mastery(
+            [
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 1, "difficulty_level": "L2"},
+                {"val": 0, "difficulty_level": "L2"},
+            ]
+        )
+        self.assertEqual(res_l2_relapse["candidate_trend"], "新近反复")
+        self.assertEqual(res_l2_relapse["relapsed_tier"], "L2")
+        self.assertEqual(res_l2_relapse["highest_mastered_tier"], "L1")
+        self.assertFalse(res_l2_relapse["exclude_as_fully_mastered"])
+
+    def test_invalid_difficulty_level_is_rejected(self) -> None:
+        record = minimal_record(self.root)
+        record["questions"][0]["difficulty_level"] = "L5"
+        with self.assertRaises(archive.ArchiveError):
+            archive.normalize_and_validate_record(self.root, record)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

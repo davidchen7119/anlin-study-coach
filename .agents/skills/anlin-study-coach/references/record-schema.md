@@ -10,6 +10,8 @@ One file represents one subject and one coherent assignment batch. Keep `batch_i
 
 `confidence`: `high`, `medium`, or `low`.
 
+`difficulty_level` (optional in legacy records; **recommended on every newly graded question**): `L1`, `L2`, `L3`, `L4`, or `null` — graded against the subject-family L1–L4 rubric in `practice-composition-brief.md` to power recency-first × difficulty-tier dynamic mastery evaluation.
+
 `observations.strength`: `single_observation`, `repeated_in_batch`, or `cross_date`.
 
 Use JSON `null` for unknown answers. Do not infer an initial answer from a correction. Every question must reference one or more paths listed in the same batch's images; every evidence question ID must exist in the batch. Merge repeated views of the same question through `source_paths` and one question ID rather than counting it twice.
@@ -22,6 +24,6 @@ Required top-level fields: schema_version (1), batch_id, analyzed_on (ISO date),
 
 Each image entry needs: rel_path (relative to homework root, forward slashes), processing_status, note.
 
-Each question entry needs: question_id (unique in batch), source_paths (array referencing image rel_paths in this batch), locator, stem, initial_answer (nullable), teacher_mark (nullable), correction (nullable), answer_status, verdict, correct_answer (nullable), reasoning, knowledge_points (array), error_types (array), confidence, evidence_note, review_required (boolean).
+Each question entry needs: question_id (unique in batch), source_paths (array referencing image rel_paths in this batch), locator, stem, initial_answer (nullable), teacher_mark (nullable), correction (nullable), answer_status, verdict, correct_answer (nullable), reasoning, knowledge_points (array), error_types (array), confidence, evidence_note, review_required (boolean). Optional (strongly recommended for all newly graded questions): difficulty_level (`"L1"` | `"L2"` | `"L3"` | `"L4"` | `null`).
 
 Each observation entry needs: knowledge_point, finding, evidence_question_ids (array, must exist in this batch's questions), strength, suggested_next_step. `cross_date` strength requires at least two distinct archive_dates in the batch.

@@ -32,6 +32,14 @@ VISIBLE_OUTPUT_DIR = "学习报告与组卷"
 RESERVED_TOP_DIRS = {VISIBLE_OUTPUT_DIR}
 QUESTION_STATUSES = {"original_visible", "corrected_only", "ambiguous", "not_answered"}
 VERDICTS = {"correct", "incorrect", "uncertain", "not_answered", "excluded"}
+DIFFICULTY_LEVELS = ("L1", "L2", "L3", "L4")
+DIFFICULTY_RANK = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
+DIFFICULTY_LABELS = {
+    "L1": "L1 基础保底",
+    "L2": "L2 校内主力",
+    "L3": "L3 校内拉分",
+    "L4": "L4 思维拓展",
+}
 CONFIDENCE = {"high", "medium", "low"}
 PROCESSING = {"reviewed", "needs_followup"}
 OBSERVATION_STRENGTH = {"single_observation", "repeated_in_batch", "cross_date"}
@@ -290,6 +298,7 @@ def init_database(db_path: Path) -> None:
                 confidence TEXT NOT NULL,
                 knowledge_points_json TEXT NOT NULL,
                 error_types_json TEXT NOT NULL,
+                difficulty_level TEXT,
                 evidence_note TEXT NOT NULL,
                 manual_confirmed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (batch_id, question_id)
@@ -317,6 +326,9 @@ def init_database(db_path: Path) -> None:
             CREATE INDEX IF NOT EXISTS idx_questions_verdict ON questions(verdict);
             """
         )
+        cols = {row["name"] for row in db.execute("PRAGMA table_info(questions)").fetchall()}
+        if "difficulty_level" not in cols:
+            db.execute("ALTER TABLE questions ADD COLUMN difficulty_level TEXT")
 
 
 def scan_archive(root: Path, full_verify: bool = False) -> dict[str, Any]:
@@ -683,6 +695,10 @@ def normalize_and_validate_record(root: Path, raw: Any, verify_files: bool = Tru
         reasoning = require_string(question, "reasoning", where)
         knowledge_points = require_string_list(question.get("knowledge_points"), f"{where}.knowledge_points")
         error_types = require_string_list(question.get("error_types"), f"{where}.error_types")
+        difficulty_level = question.get("difficulty_level")
+        if difficulty_level is not None:
+            if not isinstance(difficulty_level, str) or difficulty_level not in DIFFICULTY_RANK:
+                raise ArchiveError(f"{where}.difficulty_level 必须是 L1、L2、L3、L4 或 null")
         confidence = question.get("confidence")
         if confidence not in CONFIDENCE:
             raise ArchiveError(f"{where}.confidence 无效")
@@ -690,26 +706,28 @@ def normalize_and_validate_record(root: Path, raw: Any, verify_files: bool = Tru
         review_required = question.get("review_required")
         if not isinstance(review_required, bool):
             raise ArchiveError(f"{where}.review_required 必须为布尔值")
-        questions.append(
-            {
-                "question_id": question_id,
-                "source_paths": sorted(set(normalized_sources)),
-                "locator": locator,
-                "stem": stem,
-                "initial_answer": initial_answer,
-                "teacher_mark": teacher_mark,
-                "correction": correction,
-                "answer_status": answer_status,
-                "verdict": verdict,
-                "correct_answer": correct_answer,
-                "reasoning": reasoning,
-                "knowledge_points": knowledge_points,
-                "error_types": error_types,
-                "confidence": confidence,
-                "evidence_note": evidence_note,
-                "review_required": review_required,
-            }
-        )
+        normalized_question = {
+            "question_id": question_id,
+            "source_paths": sorted(set(normalized_sources)),
+            "locator": locator,
+            "stem": stem,
+            "initial_answer": initial_answer,
+            "teacher_mark": teacher_mark,
+            "correction": correction,
+            "answer_status": answer_status,
+            "verdict": verdict,
+            "correct_answer": correct_answer,
+            "reasoning": reasoning,
+            "knowledge_points": knowledge_points,
+            "error_types": error_types,
+            "confidence": confidence,
+            "evidence_note": evidence_note,
+            "review_required": review_required,
+        }
+        # Preserve backwards-compatible digests for historical records without `difficulty_level`.
+        if "difficulty_level" in question:
+            normalized_question["difficulty_level"] = difficulty_level
+        questions.append(normalized_question)
 
     observations_raw = raw.get("observations")
     if not isinstance(observations_raw, list):
@@ -826,9 +844,9 @@ def persist_record(root: Path, record: dict[str, Any], write_report: bool = True
                     """INSERT INTO questions(
                         batch_id, question_id, source_paths_json, answer_status, verdict,
                         review_required, initial_answer, correct_answer, correction,
-                        confidence, knowledge_points_json, error_types_json, evidence_note,
+                        confidence, knowledge_points_json, error_types_json, difficulty_level, evidence_note,
                         manual_confirmed
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
                     (
                         record["batch_id"],
                         question["question_id"],
@@ -842,6 +860,7 @@ def persist_record(root: Path, record: dict[str, Any], write_report: bool = True
                         question["confidence"],
                         json.dumps(question["knowledge_points"], ensure_ascii=False),
                         json.dumps(question["error_types"], ensure_ascii=False),
+                        question.get("difficulty_level"),
                         question["evidence_note"],
                     ),
                 )
@@ -1011,7 +1030,7 @@ def render_report(root: Path, link_prefix: str = "../../") -> str:
     )
     lines.append("")
 
-    lines.extend(["## 题目记录", "", "| 批次 | 科目 | 题目 | 题干 | 初次作答 | 批注 | 订正 | AI初判 | 状态/置信度 | 知识点 | 错因 | 证据 | 人工确认 |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"])
+    lines.extend(["## 题目记录", "", "| 批次 | 科目 | 题目 | 难度 | 题干 | 初次作答 | 批注 | 订正 | AI初判 | 状态/置信度 | 知识点 | 错因 | 证据 | 人工确认 |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"])
     for record, question in latest_entries:
             answer_label = question["answer_status"]
             if question["answer_status"] == "original_visible":
@@ -1027,10 +1046,11 @@ def render_report(root: Path, link_prefix: str = "../../") -> str:
                 for source_path in question["source_paths"]
             )
             lines.append(
-                "| {batch} | {subject} | {locator} | {stem} | {initial} | {teacher} | {correction} | {verdict} | {answer_status} / {confidence} | {knowledge} | {errors} | {evidence} ({source}) | 否 |".format(
+                "| {batch} | {subject} | {locator} | {difficulty} | {stem} | {initial} | {teacher} | {correction} | {verdict} | {answer_status} / {confidence} | {knowledge} | {errors} | {evidence} ({source}) | 否 |".format(
                     batch=fmt_md(record["batch_id"]),
                     subject=fmt_md(record["subject"]),
                     locator=fmt_md(question["locator"]),
+                    difficulty=fmt_md(question.get("difficulty_level")),
                     stem=fmt_md(question["stem"]),
                     initial=fmt_md(question["initial_answer"]),
                     teacher=fmt_md(question["teacher_mark"]),
@@ -1052,6 +1072,7 @@ def render_report(root: Path, link_prefix: str = "../../") -> str:
             [
                 f"### {fmt_md(record['subject'])} · {fmt_md(question['locator'])}（{fmt_md(record['batch_id'])}/{fmt_md(question['question_id'])}）",
                 "",
+                f"- 难度档位：{fmt_md(DIFFICULTY_LABELS.get(question.get('difficulty_level') or '', question.get('difficulty_level')))}",
                 f"- 题干：{fmt_md(question['stem'])}",
                 f"- 学生初答：{fmt_md(question['initial_answer'])}",
                 f"- 教师批注：{fmt_md(question['teacher_mark'])}",
@@ -1073,7 +1094,7 @@ def render_report(root: Path, link_prefix: str = "../../") -> str:
         lines.extend(f"- [{batch}] {fmt_md(text)}" for batch, text in followups)
     else:
         lines.append("当前没有另列待核对事项。")
-    lines.extend(["", "## 复习记录", "", "暂无独立复习事件记录；不会把建议练习或生成题当作已完成成绩。", ""])
+    lines.extend(["", "## 评估口径说明", "", "本档案统计与「时间倒序 × 难度梯级（L1–L4）」动态评估仅基于已归档的真实作业/考卷照片，组卷指导与输出文件夹不纳入掌握度统计。", ""])
     return "\n".join(lines)
 
 
@@ -1107,8 +1128,8 @@ def database_rebuild(root: Path, write_report: bool = True) -> dict[str, int]:
                 db.execute(
                     """INSERT INTO questions(batch_id, question_id, source_paths_json, answer_status, verdict,
                     review_required, initial_answer, correct_answer, correction, confidence, knowledge_points_json,
-                    error_types_json, evidence_note, manual_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
-                    (record["batch_id"], question["question_id"], json.dumps(question["source_paths"], ensure_ascii=False), question["answer_status"], question["verdict"], int(question["review_required"]), question["initial_answer"], question["correct_answer"], question["correction"], question["confidence"], json.dumps(question["knowledge_points"], ensure_ascii=False), json.dumps(question["error_types"], ensure_ascii=False), question["evidence_note"]),
+                    error_types_json, difficulty_level, evidence_note, manual_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                    (record["batch_id"], question["question_id"], json.dumps(question["source_paths"], ensure_ascii=False), question["answer_status"], question["verdict"], int(question["review_required"]), question["initial_answer"], question["correct_answer"], question["correction"], question["confidence"], json.dumps(question["knowledge_points"], ensure_ascii=False), json.dumps(question["error_types"], ensure_ascii=False), question.get("difficulty_level"), question["evidence_note"]),
                 )
             for index, observation in enumerate(record["observations"]):
                 db.execute(
@@ -1139,6 +1160,146 @@ def classify_candidate_trend(valid_seq: list[int]) -> str:
         if prior_run >= 2:
             return "新近反复"
     return "仍在波动"
+
+
+def classify_tiered_mastery(valid_attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Evaluate recency-first dynamic mastery across difficulty tiers L1 -> L4.
+
+    Rules for target tier T (rank r):
+    - Passing tier T or harder (val == 1 and rank >= r) contributes `1` to tier T's stream.
+    - Failing tier T or easier (val == 0 and rank <= r) contributes `0` to tier T's stream.
+    - Failing a strictly harder tier (val == 0 and rank > r) does NOT erase mastery of tier T.
+    - Passing an easier tier (val == 1 and rank < r) does NOT prove mastery of tier T.
+    - Untested higher tiers remain "未测试" (never marked blocking without actual attempts at that tier).
+    """
+    valid_seq = [int(a["val"]) for a in valid_attempts]
+    tagged = [a for a in valid_attempts if a.get("difficulty_level") in DIFFICULTY_RANK]
+    if not tagged:
+        fallback_trend = classify_candidate_trend(valid_seq)
+        return {
+            "candidate_trend": fallback_trend,
+            "highest_mastered_tier": None,
+            "relapsed_tier": None,
+            "blocking_tier": None,
+            "tier_mastery": "未标难度档位（按纯时间倒序评估）",
+            "tier_breakdown": {},
+            "exclude_as_fully_mastered": fallback_trend == "趋向掌握",
+        }
+
+    tier_breakdown: dict[str, dict[str, Any]] = {}
+    stream_by_tier: dict[str, list[int]] = {}
+    exact_by_tier: dict[str, list[int]] = {}
+
+    for tier in DIFFICULTY_LEVELS:
+        rank = DIFFICULTY_RANK[tier]
+        exact = [int(a["val"]) for a in tagged if a["difficulty_level"] == tier]
+        stream: list[int] = []
+        for a in tagged:
+            ar = DIFFICULTY_RANK[a["difficulty_level"]]
+            val = int(a["val"])
+            if val == 1 and ar >= rank:
+                stream.append(1)
+            elif val == 0 and ar <= rank:
+                stream.append(0)
+        exact_by_tier[tier] = exact
+        stream_by_tier[tier] = stream
+
+        stream_trend = classify_candidate_trend(stream)
+        if stream_trend == "趋向掌握":
+            state = "已稳"
+        elif not exact:
+            state = "未测试"
+        elif stream_trend == "新近反复":
+            state = "新近反复"
+        elif len(exact) == 1 and len(stream) < 2:
+            state = "单次正确(待续验)" if exact[0] == 1 else "单次出错(待续验)"
+        else:
+            state = "仍在波动"
+
+        tier_breakdown[tier] = {
+            "state": state,
+            "exact_attempts": len(exact),
+            "exact_correct": sum(1 for v in exact if v == 1),
+            "exact_incorrect": sum(1 for v in exact if v == 0),
+            "effective_stream_n": len(stream),
+        }
+
+    highest_mastered: str | None = None
+    for tier in reversed(DIFFICULTY_LEVELS):
+        if tier_breakdown[tier]["state"] == "已稳":
+            highest_mastered = tier
+            break
+
+    # Identify real relapse: a tier whose stream transitioned from >=2 passes to a recent failure
+    # AND actually has a recent failure at or below that tier.
+    relapsed_tier: str | None = None
+    for tier in DIFFICULTY_LEVELS:
+        if tier_breakdown[tier]["state"] == "新近反复":
+            relapsed_tier = tier
+            break
+
+    # Lowest attempted tier above highest_mastered (or at any tier if none mastered) with unresolved failure.
+    mastered_rank = DIFFICULTY_RANK[highest_mastered] if highest_mastered else 0
+    blocking_tier: str | None = None
+    for tier in DIFFICULTY_LEVELS:
+        if DIFFICULTY_RANK[tier] <= mastered_rank:
+            continue
+        exact = exact_by_tier[tier]
+        if exact and (exact[-1] == 0 or tier_breakdown[tier]["state"] in {"新近反复", "仍在波动", "单次出错(待续验)"}):
+            blocking_tier = tier
+            break
+
+    total_n = len(valid_attempts)
+    if total_n < 2:
+        last_tier = tagged[-1]["difficulty_level"]
+        last_val = int(tagged[-1]["val"])
+        trend = "证据不足"
+        if last_val == 0:
+            blocking_tier = last_tier
+            tier_mastery = f"证据不足（{DIFFICULTY_LABELS[last_tier]} 单次出错，待续验）"
+        else:
+            tier_mastery = f"证据不足（{DIFFICULTY_LABELS[last_tier]} 单次正确，待续验）"
+        exclude_full = False
+    elif relapsed_tier is not None:
+        trend = "新近反复"
+        if highest_mastered:
+            tier_mastery = f"{DIFFICULTY_LABELS[relapsed_tier]} 新近反复（{DIFFICULTY_LABELS[highest_mastered]} 仍稳）"
+        else:
+            tier_mastery = f"{DIFFICULTY_LABELS[relapsed_tier]} 新近反复"
+        blocking_tier = relapsed_tier
+        exclude_full = False
+    elif highest_mastered in {"L2", "L3", "L4"}:
+        trend = "趋向掌握"
+        if blocking_tier:
+            tier_mastery = f"{DIFFICULTY_LABELS[highest_mastered]} 已稳 · {DIFFICULTY_LABELS[blocking_tier]} 进阶遇阻"
+        else:
+            tier_mastery = f"{DIFFICULTY_LABELS[highest_mastered]} 已稳"
+        exclude_full = True
+    elif highest_mastered == "L1":
+        if blocking_tier:
+            trend = "仍在波动"
+            tier_mastery = f"L1 基础已稳 · 卡在 {DIFFICULTY_LABELS[blocking_tier]}"
+        else:
+            trend = "趋向掌握"
+            tier_mastery = "仅 L1 基础已稳（L2 校内主力待验证）"
+        exclude_full = False
+    else:
+        trend = "仍在波动"
+        if blocking_tier:
+            tier_mastery = f"{DIFFICULTY_LABELS[blocking_tier]} 仍在波动"
+        else:
+            tier_mastery = "基础档位仍在波动"
+        exclude_full = False
+
+    return {
+        "candidate_trend": trend,
+        "highest_mastered_tier": highest_mastered,
+        "relapsed_tier": relapsed_tier,
+        "blocking_tier": blocking_tier,
+        "tier_mastery": tier_mastery,
+        "tier_breakdown": tier_breakdown,
+        "exclude_as_fully_mastered": exclude_full,
+    }
 
 
 def build_summary(
@@ -1206,6 +1367,7 @@ def build_summary(
                     "question_id": q["question_id"],
                     "date": rec_date,
                     "locator": q["locator"],
+                    "difficulty_level": q.get("difficulty_level"),
                     "stem": q["stem"],
                     "answer_status": q["answer_status"],
                     "verdict": q["verdict"],
@@ -1234,6 +1396,7 @@ def build_summary(
                     "question_id": q["question_id"],
                     "locator": q["locator"],
                     "val": val,
+                    "difficulty_level": q.get("difficulty_level"),
                     "verdict": q["verdict"],
                     "answer_status": q["answer_status"],
                     "is_blank": is_blank,
@@ -1245,13 +1408,17 @@ def build_summary(
     kp_summaries: list[dict[str, Any]] = []
     active_mistakes_by_kp: list[dict[str, Any]] = []
     mastered_kps: list[str] = []
+    pending_tier_upgrade_kps: list[dict[str, Any]] = []
+    advancement_kps: list[dict[str, Any]] = []
 
     for (kp_subject, kp_name), attempts in sorted(kp_buckets.items(), key=lambda kv: (kv[0][0], kv[0][1])):
         valid_attempts = [a for a in attempts if a["val"] in {0, 1}]
         valid_seq = [int(a["val"]) for a in valid_attempts]
         valid_dates = [a["date"] for a in valid_attempts]
+        valid_tiers = [a["difficulty_level"] for a in valid_attempts]
         recent_slice = attempts[-8:]
-        candidate_trend = classify_candidate_trend(valid_seq)
+        tiered = classify_tiered_mastery(valid_attempts)
+        candidate_trend = tiered["candidate_trend"]
         mistakes = [a for a in valid_attempts if a["val"] == 0]
         blank_mistakes = [a for a in mistakes if a["is_blank"]]
         err_counter = Counter(err for m in mistakes for err in (m["error_types"] or (["未作答/不会做"] if m["is_blank"] else [])))
@@ -1261,9 +1428,16 @@ def build_summary(
             "name": kp_name,
             "n": len(valid_seq),
             "candidate_trend": candidate_trend,
+            "highest_mastered_tier": tiered["highest_mastered_tier"],
+            "relapsed_tier": tiered["relapsed_tier"],
+            "blocking_tier": tiered["blocking_tier"],
+            "tier_mastery": tiered["tier_mastery"],
+            "tier_breakdown": tiered["tier_breakdown"],
             "recent_seq": [a["val"] for a in recent_slice],
+            "recent_tiers": [a["difficulty_level"] for a in recent_slice],
             "recent_dates": [a["date"] for a in recent_slice],
             "long_term_seq": valid_seq,
+            "long_term_tiers": valid_tiers,
             "long_term_dates": valid_dates,
             "total_error_count": len(mistakes),
             "blank_error_count": len(blank_mistakes),
@@ -1272,43 +1446,69 @@ def build_summary(
                 "batch_id": attempts[0]["batch_id"],
                 "question_id": attempts[0]["question_id"],
                 "date": attempts[0]["date"],
+                "difficulty_level": attempts[0]["difficulty_level"],
                 "source_paths": attempts[0]["source_paths"],
             },
             "latest_evidence": {
                 "batch_id": attempts[-1]["batch_id"],
                 "question_id": attempts[-1]["question_id"],
                 "date": attempts[-1]["date"],
+                "difficulty_level": attempts[-1]["difficulty_level"],
                 "source_paths": attempts[-1]["source_paths"],
                 "verdict": attempts[-1]["verdict"],
                 "answer_status": attempts[-1]["answer_status"],
             },
         }
         kp_summaries.append(kp_entry)
-        if candidate_trend == "趋向掌握":
+        if tiered["exclude_as_fully_mastered"]:
             mastered_kps.append(kp_name)
-        elif mistakes:
-            active_mistakes_by_kp.append(
-                {
-                    "subject": kp_subject,
-                    "knowledge_point": kp_name,
-                    "candidate_trend": candidate_trend,
-                    "mistake_count": len(mistakes),
-                    "blank_count": len(blank_mistakes),
-                    "error_types": dict(err_counter.most_common()),
-                    "recent_mistake_refs": [
-                        {
-                            "batch_id": m["batch_id"],
-                            "question_id": m["question_id"],
-                            "date": m["date"],
-                            "locator": m["locator"],
-                            "is_blank": m["is_blank"],
-                            "error_types": m["error_types"],
-                            "source_paths": m["source_paths"],
-                        }
-                        for m in mistakes[-5:]
-                    ],
-                }
-            )
+            if tiered["blocking_tier"] in {"L3", "L4"}:
+                advancement_kps.append(
+                    {
+                        "subject": kp_subject,
+                        "knowledge_point": kp_name,
+                        "highest_mastered_tier": tiered["highest_mastered_tier"],
+                        "blocking_tier": tiered["blocking_tier"],
+                        "tier_mastery": tiered["tier_mastery"],
+                    }
+                )
+        else:
+            if tiered["highest_mastered_tier"] == "L1" and tiered["blocking_tier"] is None:
+                pending_tier_upgrade_kps.append(
+                    {
+                        "subject": kp_subject,
+                        "knowledge_point": kp_name,
+                        "tier_mastery": tiered["tier_mastery"],
+                        "next_verify_tier": "L2",
+                    }
+                )
+            if mistakes:
+                active_mistakes_by_kp.append(
+                    {
+                        "subject": kp_subject,
+                        "knowledge_point": kp_name,
+                        "candidate_trend": candidate_trend,
+                        "highest_mastered_tier": tiered["highest_mastered_tier"],
+                        "blocking_tier": tiered["blocking_tier"],
+                        "tier_mastery": tiered["tier_mastery"],
+                        "mistake_count": len(mistakes),
+                        "blank_count": len(blank_mistakes),
+                        "error_types": dict(err_counter.most_common()),
+                        "recent_mistake_refs": [
+                            {
+                                "batch_id": m["batch_id"],
+                                "question_id": m["question_id"],
+                                "date": m["date"],
+                                "locator": m["locator"],
+                                "difficulty_level": m["difficulty_level"],
+                                "is_blank": m["is_blank"],
+                                "error_types": m["error_types"],
+                                "source_paths": m["source_paths"],
+                            }
+                            for m in mistakes[-5:]
+                        ],
+                    }
+                )
 
     sorted_week_keys = sorted(weekly_errors.keys())[-max(1, weeks):]
     all_err_totals: Counter[str] = Counter()
@@ -1358,6 +1558,8 @@ def build_summary(
         },
         "doubtful_items": doubtful_items,
         "active_mistakes_by_kp": active_mistakes_by_kp,
+        "pending_tier_upgrade_kps": pending_tier_upgrade_kps,
+        "advancement_kps": advancement_kps,
         "mastered_kps_excluded_by_default": mastered_kps,
     }
 
@@ -1505,7 +1707,10 @@ def cmd_summary(args: argparse.Namespace) -> int:
             f"有效独立样本：{tot['eligible_independent_attempts']}（正确 {tot['correct']}，错误 {tot['incorrect']}，其中空白计错 {tot['blank_as_incorrect']}）；疑问待核对：{tot['doubtful_items']}"
         )
         for kp in summary["knowledge_points"]:
-            print(f"- [{kp['candidate_trend']}] {kp['subject']} · {kp['name']} (n={kp['n']}, 错={kp['total_error_count']}, 空白={kp['blank_error_count']})")
+            print(
+                f"- [{kp['candidate_trend']}] {kp['subject']} · {kp['name']} "
+                f"({kp['tier_mastery']} | n={kp['n']}, 错={kp['total_error_count']}, 空白={kp['blank_error_count']})"
+            )
     return 0
 
 
