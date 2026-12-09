@@ -26,7 +26,10 @@ SCHEMA_VERSION = 1
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 DATE_COMPACT = re.compile(r"^\d{8}$")
 DATE_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+YEAR_DIR = re.compile(r"^\d{4}$")
 BATCH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$")
+VISIBLE_OUTPUT_DIR = "学习报告与组卷"
+RESERVED_TOP_DIRS = {VISIBLE_OUTPUT_DIR}
 QUESTION_STATUSES = {"original_visible", "corrected_only", "ambiguous", "not_answered"}
 VERDICTS = {"correct", "incorrect", "uncertain", "not_answered", "excluded"}
 CONFIDENCE = {"high", "medium", "low"}
@@ -133,7 +136,67 @@ def study_paths(root: Path) -> dict[str, Path]:
         "records": base / "records",
         "database": base / "learning.db",
         "reports": base / "reports",
+        "practice": base / "practice",
+        "profile": base / "profile.json",
+        "resolutions": base / "followup_resolutions.json",
+        "visible_output": root / VISIBLE_OUTPUT_DIR,
     }
+
+
+def read_profile(root: Path) -> dict[str, Any]:
+    path = study_paths(root)["profile"]
+    if not path.exists():
+        return {}
+    data = load_json(path)
+    return data if isinstance(data, dict) else {}
+
+
+def cold_archived_years(root: Path) -> set[str]:
+    profile = read_profile(root)
+    raw = profile.get("cold_archived_years", [])
+    if not isinstance(raw, list):
+        return set()
+    years: set[str] = set()
+    for item in raw:
+        text = str(item).strip()
+        if YEAR_DIR.fullmatch(text):
+            years.add(text)
+    return years
+
+
+def read_followup_resolutions(root: Path) -> list[dict[str, Any]]:
+    path = study_paths(root)["resolutions"]
+    if not path.exists():
+        return []
+    data = load_json(path)
+    if isinstance(data, dict) and isinstance(data.get("resolutions"), list):
+        return [item for item in data["resolutions"] if isinstance(item, dict)]
+    return []
+
+
+def parse_image_rel_path(rel_path: str) -> tuple[str, str] | None:
+    """Parse `<subject>/<YYYYMMDD>/<file>` or `<subject>/<YYYY>/<YYYYMMDD>/<file>`."""
+    parts = rel_path.split("/")
+    if len(parts) == 3:
+        subject, date_part, _ = parts
+        archive_date = archive_date_from_folder(date_part)
+        if subject and not subject.startswith(".") and subject not in RESERVED_TOP_DIRS and archive_date:
+            return subject, archive_date
+        return None
+    if len(parts) == 4:
+        subject, year_part, date_part, _ = parts
+        archive_date = archive_date_from_folder(date_part)
+        if (
+            subject
+            and not subject.startswith(".")
+            and subject not in RESERVED_TOP_DIRS
+            and YEAR_DIR.fullmatch(year_part)
+            and archive_date
+            and archive_date.startswith(year_part + "-")
+        ):
+            return subject, archive_date
+        return None
+    return None
 
 
 def read_manifest(path: Path) -> dict[str, Any]:
@@ -149,24 +212,36 @@ def read_manifest(path: Path) -> dict[str, Any]:
 
 
 def iter_images(root: Path) -> Iterable[tuple[str, str, str, Path]]:
-    """Yield subject, archive date, root-relative path, image path."""
+    """Yield subject, archive date, root-relative path, image path.
+
+    Supports both `<subject>/<YYYYMMDD>/<image>` and `<subject>/<YYYY>/<YYYYMMDD>/<image>`.
+    """
     for subject_dir in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
-        if not subject_dir.is_dir() or subject_dir.name.startswith("."):
+        if not subject_dir.is_dir() or subject_dir.name.startswith(".") or subject_dir.name in RESERVED_TOP_DIRS:
             continue
-        for date_dir in sorted(subject_dir.iterdir(), key=lambda item: item.name.casefold()):
-            if not date_dir.is_dir() or date_dir.name.startswith("."):
+        for child_dir in sorted(subject_dir.iterdir(), key=lambda item: item.name.casefold()):
+            if not child_dir.is_dir() or child_dir.name.startswith("."):
                 continue
-            archive_date = archive_date_from_folder(date_dir.name)
-            if not archive_date:
-                continue
-            for image_path in sorted(date_dir.iterdir(), key=lambda item: item.name.casefold()):
-                if image_path.name.startswith(".") or not image_path.is_file():
-                    continue
-                if image_path.suffix.lower() not in IMAGE_SUFFIXES:
-                    continue
-                rel_path = image_path.relative_to(root).as_posix()
-                _, resolved_path = safe_relative_path(root, rel_path)
-                yield subject_dir.name, archive_date, rel_path, resolved_path
+            direct_date = archive_date_from_folder(child_dir.name)
+            date_dirs: list[tuple[str, Path]] = []
+            if direct_date:
+                date_dirs.append((direct_date, child_dir))
+            elif YEAR_DIR.fullmatch(child_dir.name):
+                for nested_dir in sorted(child_dir.iterdir(), key=lambda item: item.name.casefold()):
+                    if not nested_dir.is_dir() or nested_dir.name.startswith("."):
+                        continue
+                    nested_date = archive_date_from_folder(nested_dir.name)
+                    if nested_date and nested_date.startswith(child_dir.name + "-"):
+                        date_dirs.append((nested_date, nested_dir))
+            for archive_date, date_dir in date_dirs:
+                for image_path in sorted(date_dir.iterdir(), key=lambda item: item.name.casefold()):
+                    if image_path.name.startswith(".") or not image_path.is_file():
+                        continue
+                    if image_path.suffix.lower() not in IMAGE_SUFFIXES:
+                        continue
+                    rel_path = image_path.relative_to(root).as_posix()
+                    _, resolved_path = safe_relative_path(root, rel_path)
+                    yield subject_dir.name, archive_date, rel_path, resolved_path
 
 
 @contextmanager
@@ -244,20 +319,46 @@ def init_database(db_path: Path) -> None:
         )
 
 
-def scan_archive(root: Path) -> dict[str, Any]:
+def scan_archive(root: Path, full_verify: bool = False) -> dict[str, Any]:
     root = ensure_root(root)
     paths = study_paths(root)
     manifest = read_manifest(paths["manifest"])
     previous = manifest["images"]
+    cold_years = cold_archived_years(root)
+
+    # Fast-path stat cache: reuse SHA-256 when (rel_path, size_bytes, mtime_ns) is unchanged.
+    cached_by_rel: dict[str, tuple[str, int, int]] = {}
+    if not full_verify:
+        for digest, prior in previous.items():
+            if not isinstance(prior, dict) or not isinstance(prior.get("paths"), dict):
+                continue
+            for rel, details in prior["paths"].items():
+                if (
+                    isinstance(details, dict)
+                    and details.get("status") == "present"
+                    and isinstance(details.get("size_bytes"), int)
+                    and isinstance(details.get("mtime_ns"), int)
+                ):
+                    cached_by_rel[rel] = (digest, details["size_bytes"], details["mtime_ns"])
+
     discovered: dict[str, dict[str, Any]] = {}
+    hash_reused_paths = 0
+    hashed_paths = 0
 
     for subject, archive_date, rel_path, path in iter_images(root):
-        digest = file_sha256(path)
+        meta = file_metadata(path)
+        cached = cached_by_rel.get(rel_path)
+        if cached and cached[1] == meta["size_bytes"] and cached[2] == meta["mtime_ns"]:
+            digest = cached[0]
+            hash_reused_paths += 1
+        else:
+            digest = file_sha256(path)
+            hashed_paths += 1
         item = discovered.setdefault(
             digest,
             {"image_sha256": digest, "image_id": digest[:16], "paths": {}, "subjects": set(), "archive_dates": set()},
         )
-        item["paths"][rel_path] = {"status": "present", **file_metadata(path)}
+        item["paths"][rel_path] = {"status": "present", **meta}
         item["subjects"].add(subject)
         item["archive_dates"].add(archive_date)
 
@@ -265,11 +366,14 @@ def scan_archive(root: Path) -> dict[str, Any]:
     for digest, prior in previous.items():
         if not isinstance(prior, dict) or not isinstance(prior.get("paths"), dict):
             raise ArchiveError(f"Manifest 中圖片記錄格式錯誤: {digest}")
-        paths_state = {
-            rel: {**details, "status": "missing"}
-            for rel, details in prior["paths"].items()
-            if isinstance(details, dict)
-        }
+        paths_state = {}
+        for rel, details in prior["paths"].items():
+            if not isinstance(details, dict):
+                continue
+            parsed = parse_image_rel_path(rel)
+            rel_year = parsed[1][:4] if parsed else ""
+            absent_status = "cold_archived" if rel_year and rel_year in cold_years else "missing"
+            paths_state[rel] = {**details, "status": absent_status}
         updated[digest] = {
             "image_sha256": digest,
             "image_id": digest[:16],
@@ -307,11 +411,19 @@ def scan_archive(root: Path) -> dict[str, Any]:
         "discovered_paths": sum(len(item["paths"]) for item in discovered.values()),
         "unique_images": len(images_out),
         "duplicate_content_paths": sum(max(0, len(item["rel_paths"]) - 1) for item in images_out),
+        "hash_reused_paths": hash_reused_paths,
+        "hashed_paths": hashed_paths,
         "missing_paths": sum(
             1
             for item in updated.values()
             for path_item in item["paths"].values()
             if path_item.get("status") == "missing"
+        ),
+        "cold_archived_paths": sum(
+            1
+            for item in updated.values()
+            for path_item in item["paths"].values()
+            if path_item.get("status") == "cold_archived"
         ),
         "images": images_out,
     }
@@ -321,7 +433,28 @@ def list_record_files(root: Path) -> list[Path]:
     records_dir = study_paths(root)["records"]
     if not records_dir.exists():
         return []
-    return sorted(records_dir.glob("*.json"), key=lambda path: path.name.casefold())
+    return sorted(
+        (path for path in records_dir.rglob("*.json") if path.is_file() and not path.name.startswith(".")),
+        key=lambda path: path.relative_to(records_dir).as_posix().casefold(),
+    )
+
+
+def find_existing_record_path(root: Path, batch_id: str) -> Path | None:
+    target_name = f"{batch_id}.json"
+    for path in list_record_files(root):
+        if path.name == target_name:
+            return path
+    return None
+
+
+def record_target_path(root: Path, record: dict[str, Any]) -> Path:
+    existing = find_existing_record_path(root, record["batch_id"])
+    if existing is not None:
+        return existing
+    year = (record.get("archive_dates") or [record["analyzed_on"]])[-1][:4]
+    if not YEAR_DIR.fullmatch(year):
+        year = record["analyzed_on"][:4]
+    return study_paths(root)["records"] / year / f"{record['batch_id']}.json"
 
 
 def load_records(root: Path) -> list[dict[str, Any]]:
@@ -337,26 +470,39 @@ def load_records(root: Path) -> list[dict[str, Any]]:
 def indexed_images(root: Path) -> dict[str, dict[str, Any]]:
     manifest = read_manifest(study_paths(root)["manifest"])
     records = sorted(load_records(root), key=lambda item: (item["analyzed_on"], item.get("recorded_at", ""), item["batch_id"]))
-    status_by_sha: dict[str, str] = {}
+    status_by_sha: dict[str, tuple[str, str]] = {}
     for record in records:
         grouped: dict[str, list[str]] = defaultdict(list)
+        stamp = record.get("recorded_at") or f"{record['analyzed_on']}T00:00:00"
         for image in record.get("images", []):
             sha = image.get("image_sha256")
             status = image.get("processing_status")
             if sha and status in PROCESSING:
                 grouped[sha].append(status)
         for sha, states in grouped.items():
-            status_by_sha[sha] = "needs_followup" if "needs_followup" in states else "reviewed"
+            resolved_state = "needs_followup" if "needs_followup" in states else "reviewed"
+            status_by_sha[sha] = (resolved_state, stamp)
+
+    for res in read_followup_resolutions(root):
+        sha = res.get("image_sha256")
+        resolved_at = str(res.get("resolved_at") or "")
+        if sha and sha in status_by_sha:
+            prev_state, prev_stamp = status_by_sha[sha]
+            if prev_state == "needs_followup" and (not prev_stamp or resolved_at >= prev_stamp):
+                status_by_sha[sha] = ("reviewed", resolved_at)
+
     output: dict[str, dict[str, Any]] = {}
     for sha, data in manifest["images"].items():
         present = sorted(path for path, info in data["paths"].items() if info.get("status") == "present")
         missing = sorted(path for path, info in data["paths"].items() if info.get("status") == "missing")
-        state = status_by_sha.get(sha, "new")
+        cold_archived = sorted(path for path, info in data["paths"].items() if info.get("status") == "cold_archived")
+        state = status_by_sha[sha][0] if sha in status_by_sha else "new"
         output[sha] = {
             "image_id": sha[:16],
             "image_sha256": sha,
             "rel_paths": present,
             "missing_paths": missing,
+            "cold_archived_paths": cold_archived,
             "subject": data.get("subjects", [None])[0] if len(data.get("subjects", [])) == 1 else None,
             "archive_date": data.get("archive_dates", [None])[0] if len(data.get("archive_dates", [])) == 1 else None,
             "subjects": data.get("subjects", []),
@@ -364,6 +510,29 @@ def indexed_images(root: Path) -> dict[str, dict[str, Any]]:
             "state": state,
         }
     return output
+
+
+def close_followup_image(root: Path, image_ref: str, note: str) -> dict[str, Any]:
+    root = ensure_root(root)
+    indexed = indexed_images(root)
+    matched_sha: str | None = None
+    for sha, info in indexed.items():
+        if image_ref == sha or image_ref == info["image_id"] or image_ref in info["rel_paths"] or image_ref in info["missing_paths"]:
+            matched_sha = sha
+            break
+    if not matched_sha:
+        raise ArchiveError(f"未在档案中找到匹配的图片: {image_ref}")
+    res_path = study_paths(root)["resolutions"]
+    existing = read_followup_resolutions(root)
+    entry = {
+        "image_sha256": matched_sha,
+        "image_id": matched_sha[:16],
+        "resolved_at": now_iso(),
+        "note": note.strip() or "家长确认关闭待核对状态",
+    }
+    existing.append(entry)
+    write_atomic(res_path, json_bytes({"schema_version": SCHEMA_VERSION, "resolutions": existing}))
+    return entry
 
 
 def validate_iso_date(value: Any, field: str) -> str:
@@ -434,12 +603,12 @@ def normalize_and_validate_record(root: Path, raw: Any, verify_files: bool = Tru
             raise ArchiveError(f"图片格式不受支持: {rel_path}")
         if verify_files and not file_path.is_file():
             raise ArchiveError(f"图片不存在: {rel_path}")
-        parts = rel_path.split("/")
-        if len(parts) != 3 or parts[0] != subject:
-            raise ArchiveError(f"图片路径必须与科目 {subject} 匹配并符合 科目/日期/文件 结构: {rel_path}")
-        path_date = archive_date_from_folder(parts[1])
-        if not path_date:
-            raise ArchiveError(f"图片目录名不是有效归档日期: {rel_path}")
+        parsed_rel = parse_image_rel_path(rel_path)
+        if not parsed_rel or parsed_rel[0] != subject:
+            raise ArchiveError(
+                f"图片路径必须与科目 {subject} 匹配并符合 科目/日期/文件 或 科目/年份/日期/文件 结构: {rel_path}"
+            )
+        path_date = parsed_rel[1]
         computed_dates.add(path_date)
         provided_digest = image.get("image_sha256")
         if verify_files:
@@ -600,9 +769,24 @@ def record_digest(record: dict[str, Any]) -> str:
     return hashlib.sha256(json_bytes(comparable)).hexdigest()
 
 
-def persist_record(root: Path, record: dict[str, Any]) -> dict[str, Any]:
+def write_report_outputs(root: Path, include_visible: bool = True) -> dict[str, Path]:
     paths = study_paths(root)
-    record_path = paths["records"] / f"{record['batch_id']}.json"
+    internal_path = paths["reports"] / "learning-report.md"
+    internal_md = render_report(root, link_prefix="../../")
+    write_atomic(internal_path, internal_md.encode("utf-8"))
+    written: dict[str, Path] = {"internal": internal_path}
+    if include_visible:
+        visible_path = paths["visible_output"] / "learning-report.md"
+        visible_md = render_report(root, link_prefix="../")
+        write_atomic(visible_path, visible_md.encode("utf-8"))
+        written["visible"] = visible_path
+    return written
+
+
+def persist_record(root: Path, record: dict[str, Any], write_report: bool = True) -> dict[str, Any]:
+    paths = study_paths(root)
+    record_path = record_target_path(root, record)
+    rel_record_path = record_path.relative_to(root).as_posix()
     digest = record_digest(record)
     if record_path.exists():
         existing = load_json(record_path)
@@ -611,7 +795,7 @@ def persist_record(root: Path, record: dict[str, Any]) -> dict[str, Any]:
             raise ArchiveError(
                 f"batch_id {record['batch_id']} 已有不同内容的不可变记录；请为新分析使用新的 batch_id。"
             )
-        database_rebuild(root)
+        database_rebuild(root, write_report=write_report)
         return {"record_path": record_path, "record_sha256": existing_digest, "already_ingested": True}
 
     init_database(paths["database"])
@@ -622,7 +806,7 @@ def persist_record(root: Path, record: dict[str, Any]) -> dict[str, Any]:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "INSERT INTO batches(batch_id, subject, analyzed_on, record_sha256, record_path, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (record["batch_id"], record["subject"], record["analyzed_on"], digest, str(record_path), now_iso()),
+                (record["batch_id"], record["subject"], record["analyzed_on"], digest, rel_record_path, now_iso()),
             )
             unique_images: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for image in record["images"]:
@@ -674,9 +858,8 @@ def persist_record(root: Path, record: dict[str, Any]) -> dict[str, Any]:
                         observation["suggested_next_step"],
                     ),
                 )
-        markdown = render_report(root)
-        report_path = paths["reports"] / "learning-report.md"
-        write_atomic(report_path, markdown.encode("utf-8"))
+        if write_report:
+            write_report_outputs(root, include_visible=True)
     except Exception:
         # The immutable record is retained as the source of truth and can rebuild SQLite.
         raise
@@ -721,7 +904,7 @@ def latest_question_entries(records: list[dict[str, Any]]) -> tuple[list[tuple[d
     return list(latest.values()), total - len(latest)
 
 
-def render_report(root: Path) -> str:
+def render_report(root: Path, link_prefix: str = "../../") -> str:
     root = ensure_root(root)
     records = load_records(root)
     lines = [
@@ -840,7 +1023,7 @@ def render_report(root: Path) -> str:
             elif question["answer_status"] == "not_answered":
                 answer_label = "未作答(已排除)" if question["verdict"] == "excluded" else "空白未作答(计错)"
             source = ", ".join(
-                f"[{fmt_md(source_path)}](<{(root / Path(*source_path.split('/'))).as_posix()}>)"
+                f"[{fmt_md(source_path)}](<{link_prefix}{source_path}>)"
                 for source_path in question["source_paths"]
             )
             lines.append(
@@ -877,7 +1060,7 @@ def render_report(root: Path) -> str:
                 f"- AI 判定与解析：{fmt_md(question['verdict'])}；{fmt_md(question['reasoning'])}",
                 f"- 证据/不确定处：{fmt_md(question['evidence_note'])}",
                 "- 原图：" + "；".join(
-                    f"[{fmt_md(source_path)}](<{(root / Path(*source_path.split('/'))).as_posix()}>)"
+                    f"[{fmt_md(source_path)}](<{link_prefix}{source_path}>)"
                     for source_path in question["source_paths"]
                 ),
                 "",
@@ -894,20 +1077,23 @@ def render_report(root: Path) -> str:
     return "\n".join(lines)
 
 
-def database_rebuild(root: Path) -> dict[str, int]:
+def database_rebuild(root: Path, write_report: bool = True) -> dict[str, int]:
     root = ensure_root(root)
     paths = study_paths(root)
-    records = [normalize_and_validate_record(root, record, verify_files=False) for record in load_records(root)]
+    record_pairs = [
+        (path, normalize_and_validate_record(root, load_json(path), verify_files=False))
+        for path in list_record_files(root)
+    ]
     init_database(paths["database"])
     with parse_db_connection(paths["database"]) as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM batches")
-        for record in records:
-            record_path = paths["records"] / f"{record['batch_id']}.json"
+        for record_path, record in record_pairs:
+            rel_record_path = record_path.relative_to(root).as_posix()
             digest = record_digest(record)
             db.execute(
                 "INSERT INTO batches(batch_id, subject, analyzed_on, record_sha256, record_path, ingested_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (record["batch_id"], record["subject"], record["analyzed_on"], digest, str(record_path), now_iso()),
+                (record["batch_id"], record["subject"], record["analyzed_on"], digest, rel_record_path, now_iso()),
             )
             by_sha: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for image in record["images"]:
@@ -929,9 +1115,251 @@ def database_rebuild(root: Path) -> dict[str, int]:
                     "INSERT INTO observations(batch_id, observation_index, knowledge_point, finding, evidence_question_ids_json, strength, suggested_next_step) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (record["batch_id"], index, observation["knowledge_point"], observation["finding"], json.dumps(observation["evidence_question_ids"], ensure_ascii=False), observation["strength"], observation["suggested_next_step"]),
                 )
-    report_path = paths["reports"] / "learning-report.md"
-    write_atomic(report_path, render_report(root).encode("utf-8"))
-    return {"batches": len(records), "questions": sum(len(record["questions"]) for record in records)}
+    if write_report:
+        write_report_outputs(root, include_visible=True)
+    return {"batches": len(record_pairs), "questions": sum(len(record["questions"]) for _, record in record_pairs)}
+
+
+def classify_candidate_trend(valid_seq: list[int]) -> str:
+    """Compute a recency-first candidate trend tag from chronological 0/1 attempts."""
+    n = len(valid_seq)
+    if n < 2:
+        return "证据不足"
+    if n >= 3 and valid_seq[-3:] == [1, 1, 1]:
+        return "趋向掌握"
+    if n == 2 and valid_seq == [1, 1]:
+        return "趋向掌握"
+    if valid_seq[-1] == 0:
+        prior_run = 0
+        for val in reversed(valid_seq[:-1]):
+            if val == 1:
+                prior_run += 1
+            else:
+                break
+        if prior_run >= 2:
+            return "新近反复"
+    return "仍在波动"
+
+
+def build_summary(
+    root: Path,
+    subject: str | None = None,
+    since: str | None = None,
+    weeks: int = 8,
+) -> dict[str, Any]:
+    """Build a compact, multi-year-scalable summary so LLMs never need to re-read hundreds of raw JSON files."""
+    root = ensure_root(root)
+    since_date = validate_iso_date(since, "--since") if since else None
+    all_records = sorted(load_records(root), key=lambda item: (item["analyzed_on"], item.get("recorded_at", ""), item["batch_id"]))
+    filtered_records = []
+    for rec in all_records:
+        if subject and rec["subject"] != subject:
+            continue
+        rec_date = (rec.get("archive_dates") or [rec["analyzed_on"]])[-1]
+        if since_date and rec_date < since_date:
+            continue
+        filtered_records.append(rec)
+
+    latest_entries, reanalysis_count = latest_question_entries(filtered_records)
+    latest_entries.sort(
+        key=lambda pair: (
+            (pair[0].get("archive_dates") or [pair[0]["analyzed_on"]])[-1],
+            pair[0]["analyzed_on"],
+            pair[0]["batch_id"],
+            pair[1]["question_id"],
+        )
+    )
+
+    kp_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    doubtful_items: list[dict[str, Any]] = []
+    weekly_errors: dict[str, Counter[str]] = defaultdict(Counter)
+
+    total_eligible_correct = 0
+    total_eligible_incorrect = 0
+    total_blank_incorrect = 0
+
+    for record, q in latest_entries:
+        rec_subject = record["subject"]
+        rec_date = (record.get("archive_dates") or [record["analyzed_on"]])[-1]
+        is_eligible = eligible_first_attempt(q)
+        is_blank = (q["answer_status"] == "not_answered" or q["verdict"] == "not_answered") and q["verdict"] != "excluded"
+        val: int | None = None
+        if is_eligible:
+            if q["verdict"] == "correct":
+                val = 1
+                total_eligible_correct += 1
+            else:
+                val = 0
+                total_eligible_incorrect += 1
+                if is_blank:
+                    total_blank_incorrect += 1
+
+        if (
+            q.get("review_required", False)
+            or q["verdict"] == "uncertain"
+            or q["answer_status"] in {"ambiguous", "corrected_only"}
+        ):
+            doubtful_items.append(
+                {
+                    "subject": rec_subject,
+                    "batch_id": record["batch_id"],
+                    "question_id": q["question_id"],
+                    "date": rec_date,
+                    "locator": q["locator"],
+                    "stem": q["stem"],
+                    "answer_status": q["answer_status"],
+                    "verdict": q["verdict"],
+                    "confidence": q["confidence"],
+                    "knowledge_points": q["knowledge_points"],
+                    "evidence_note": q["evidence_note"],
+                    "source_paths": q["source_paths"],
+                }
+            )
+
+        if val == 0:
+            iso_year, iso_week, _ = date.fromisoformat(rec_date).isocalendar()
+            week_key = f"{iso_year}-W{iso_week:02d}"
+            err_labels = list(q.get("error_types") or [])
+            if not err_labels and is_blank:
+                err_labels = ["未作答/不会做"]
+            for err in err_labels:
+                weekly_errors[week_key][err] += 1
+
+        kps = q.get("knowledge_points") or ["未归类知识点"]
+        for kp in kps:
+            kp_buckets[(rec_subject, kp)].append(
+                {
+                    "date": rec_date,
+                    "batch_id": record["batch_id"],
+                    "question_id": q["question_id"],
+                    "locator": q["locator"],
+                    "val": val,
+                    "verdict": q["verdict"],
+                    "answer_status": q["answer_status"],
+                    "is_blank": is_blank,
+                    "error_types": list(q.get("error_types") or []),
+                    "source_paths": q["source_paths"],
+                }
+            )
+
+    kp_summaries: list[dict[str, Any]] = []
+    active_mistakes_by_kp: list[dict[str, Any]] = []
+    mastered_kps: list[str] = []
+
+    for (kp_subject, kp_name), attempts in sorted(kp_buckets.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        valid_attempts = [a for a in attempts if a["val"] in {0, 1}]
+        valid_seq = [int(a["val"]) for a in valid_attempts]
+        valid_dates = [a["date"] for a in valid_attempts]
+        recent_slice = attempts[-8:]
+        candidate_trend = classify_candidate_trend(valid_seq)
+        mistakes = [a for a in valid_attempts if a["val"] == 0]
+        blank_mistakes = [a for a in mistakes if a["is_blank"]]
+        err_counter = Counter(err for m in mistakes for err in (m["error_types"] or (["未作答/不会做"] if m["is_blank"] else [])))
+
+        kp_entry = {
+            "subject": kp_subject,
+            "name": kp_name,
+            "n": len(valid_seq),
+            "candidate_trend": candidate_trend,
+            "recent_seq": [a["val"] for a in recent_slice],
+            "recent_dates": [a["date"] for a in recent_slice],
+            "long_term_seq": valid_seq,
+            "long_term_dates": valid_dates,
+            "total_error_count": len(mistakes),
+            "blank_error_count": len(blank_mistakes),
+            "top_error_types": dict(err_counter.most_common(5)),
+            "earliest_evidence": {
+                "batch_id": attempts[0]["batch_id"],
+                "question_id": attempts[0]["question_id"],
+                "date": attempts[0]["date"],
+                "source_paths": attempts[0]["source_paths"],
+            },
+            "latest_evidence": {
+                "batch_id": attempts[-1]["batch_id"],
+                "question_id": attempts[-1]["question_id"],
+                "date": attempts[-1]["date"],
+                "source_paths": attempts[-1]["source_paths"],
+                "verdict": attempts[-1]["verdict"],
+                "answer_status": attempts[-1]["answer_status"],
+            },
+        }
+        kp_summaries.append(kp_entry)
+        if candidate_trend == "趋向掌握":
+            mastered_kps.append(kp_name)
+        elif mistakes:
+            active_mistakes_by_kp.append(
+                {
+                    "subject": kp_subject,
+                    "knowledge_point": kp_name,
+                    "candidate_trend": candidate_trend,
+                    "mistake_count": len(mistakes),
+                    "blank_count": len(blank_mistakes),
+                    "error_types": dict(err_counter.most_common()),
+                    "recent_mistake_refs": [
+                        {
+                            "batch_id": m["batch_id"],
+                            "question_id": m["question_id"],
+                            "date": m["date"],
+                            "locator": m["locator"],
+                            "is_blank": m["is_blank"],
+                            "error_types": m["error_types"],
+                            "source_paths": m["source_paths"],
+                        }
+                        for m in mistakes[-5:]
+                    ],
+                }
+            )
+
+    sorted_week_keys = sorted(weekly_errors.keys())[-max(1, weeks):]
+    all_err_totals: Counter[str] = Counter()
+    for wk in sorted_week_keys:
+        all_err_totals.update(weekly_errors[wk])
+    error_series = {
+        err: [weekly_errors[wk].get(err, 0) for wk in sorted_week_keys]
+        for err, _ in all_err_totals.most_common()
+    }
+
+    indexed = indexed_images(root)
+    pending_by_subject: Counter[str] = Counter()
+    for info in indexed.values():
+        if info["rel_paths"] and info["state"] in {"new", "needs_followup"}:
+            for subj in info["subjects"] or ["未分类"]:
+                pending_by_subject[subj] += 1
+
+    return {
+        "root": str(root),
+        "visible_output_dir": str(study_paths(root)["visible_output"]),
+        "scope": {
+            "subject": subject or "all",
+            "since": since_date,
+            "weeks_window": weeks,
+            "total_archived_batches": len(all_records),
+            "filtered_batches": len(filtered_records),
+            "deduplicated_questions": len(latest_entries),
+            "merged_reanalysis": reanalysis_count,
+        },
+        "profile": read_profile(root),
+        "totals": {
+            "eligible_independent_attempts": total_eligible_correct + total_eligible_incorrect,
+            "correct": total_eligible_correct,
+            "incorrect": total_eligible_incorrect,
+            "blank_as_incorrect": total_blank_incorrect,
+            "doubtful_items": len(doubtful_items),
+        },
+        "queue_status": {
+            "pending_by_subject": dict(sorted(pending_by_subject.items())),
+            "missing_paths": sum(len(info["missing_paths"]) for info in indexed.values()),
+            "cold_archived_paths": sum(len(info["cold_archived_paths"]) for info in indexed.values()),
+        },
+        "knowledge_points": kp_summaries,
+        "weekly_error_matrix": {
+            "weeks": sorted_week_keys,
+            "error_series": error_series,
+        },
+        "doubtful_items": doubtful_items,
+        "active_mistakes_by_kp": active_mistakes_by_kp,
+        "mastered_kps_excluded_by_default": mastered_kps,
+    }
 
 
 def output_json(value: Any) -> None:
@@ -940,7 +1368,7 @@ def output_json(value: Any) -> None:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     root = ensure_root(Path(args.root))
-    result = scan_archive(root)
+    result = scan_archive(root, full_verify=args.full_verify)
     if args.subject:
         result["images"] = [item for item in result["images"] if args.subject in item["subjects"]]
     if args.date:
@@ -949,8 +1377,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if args.json:
         output_json(result)
     else:
-        print(f"已扫描 {result['discovered_paths']} 张照片路径，识别出 {result['unique_images']} 份不同图片内容。")
-        print(f"已记录 {result['missing_paths']} 条已失联的历史路径。原图未移动、复制或修改。")
+        print(
+            f"已扫描 {result['discovered_paths']} 张照片路径，识别出 {result['unique_images']} 份不同图片内容"
+            f"（缓存复用 {result['hash_reused_paths']}，新算哈希 {result['hashed_paths']}）。"
+        )
+        print(
+            f"已记录 {result['missing_paths']} 条失联路径、{result['cold_archived_paths']} 条冷归档年份路径。原图未移动、复制或修改。"
+        )
         for item in result["images"]:
             print(f"{item['image_id']}  {'、'.join(item['subjects'])}  {'、'.join(item['archive_dates'])}  {'; '.join(item['rel_paths'])}")
     return 0
@@ -983,17 +1416,19 @@ def cmd_status(args: argparse.Namespace) -> int:
         "needs_followup_images": len(followup),
         "analyzed_batches": len(records),
         "missing_paths": sum(len(item["missing_paths"]) for item in indexed.values()),
+        "cold_archived_paths": sum(len(item["cold_archived_paths"]) for item in indexed.values()),
         "manifest_updated_at": manifest.get("updated_at"),
         "database": str(paths["database"]),
         "record_dir": str(paths["records"]),
         "report": str(paths["reports"] / "learning-report.md"),
+        "visible_output_dir": str(paths["visible_output"]),
     }
     if args.json:
         output_json(value)
     else:
         print(f"照片内容：{value['unique_images']} 份；新照片待处理：{value['new_images']} 份；待核对：{value['needs_followup_images']} 份")
-        print(f"已存分析批次：{value['analyzed_batches']}；失联历史路径：{value['missing_paths']}")
-        print(f"档案目录：{paths['base']}")
+        print(f"已存分析批次：{value['analyzed_batches']}；失联路径：{value['missing_paths']}；冷归档年份路径：{value['cold_archived_paths']}")
+        print(f"内部档案目录：{paths['base']}；可见输出目录：{paths['visible_output']}")
     return 0
 
 
@@ -1029,40 +1464,76 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     root = ensure_root(Path(args.root))
     raw = load_json(Path(args.file).expanduser().resolve())
     record = normalize_and_validate_record(root, raw)
-    result = persist_record(root, record)
+    write_rep = not args.no_report
+    result = persist_record(root, record, write_report=write_rep)
     print(("已存在相同批次，未重复写入" if result["already_ingested"] else "已保存模型分析记录") + f"：{result['record_path']}")
-    print(f"报告已更新：{study_paths(root)['reports'] / 'learning-report.md'}")
+    if write_rep:
+        print(f"报告已更新：{study_paths(root)['reports'] / 'learning-report.md'}")
+        print(f"可见副本已同步：{study_paths(root)['visible_output'] / 'learning-report.md'}")
+    else:
+        print("已按 --no-report 仅完成入库留存，待用户确认后再输出报告与看板。")
     return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
     root = ensure_root(Path(args.root))
-    text = render_report(root)
-    output_path = Path(args.output).expanduser() if args.output else study_paths(root)["reports"] / "learning-report.md"
-    if not output_path.is_absolute():
-        output_path = root / output_path
-    write_atomic(output_path, text.encode("utf-8"))
-    print(f"学习报告已生成：{output_path.resolve()}")
+    if args.output:
+        output_path = Path(args.output).expanduser()
+        if not output_path.is_absolute():
+            output_path = root / output_path
+        text = render_report(root, link_prefix="../" if output_path.parent == study_paths(root)["visible_output"] else "../../")
+        write_atomic(output_path, text.encode("utf-8"))
+        print(f"学习报告已生成：{output_path.resolve()}")
+        return 0
+    written = write_report_outputs(root, include_visible=not args.no_visible_mirror)
+    print(f"学习报告已生成：{written['internal'].resolve()}")
+    if "visible" in written:
+        print(f"可见输出已同步：{written['visible'].resolve()}")
+    return 0
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    summary = build_summary(root, subject=args.subject, since=args.since, weeks=args.weeks)
+    if args.json:
+        output_json(summary)
+    else:
+        sc = summary["scope"]
+        tot = summary["totals"]
+        print(f"范围：{sc['subject']}（批次 {sc['filtered_batches']}/{sc['total_archived_batches']}，去重题条 {sc['deduplicated_questions']}）")
+        print(
+            f"有效独立样本：{tot['eligible_independent_attempts']}（正确 {tot['correct']}，错误 {tot['incorrect']}，其中空白计错 {tot['blank_as_incorrect']}）；疑问待核对：{tot['doubtful_items']}"
+        )
+        for kp in summary["knowledge_points"]:
+            print(f"- [{kp['candidate_trend']}] {kp['subject']} · {kp['name']} (n={kp['n']}, 错={kp['total_error_count']}, 空白={kp['blank_error_count']})")
+    return 0
+
+
+def cmd_close_followup(args: argparse.Namespace) -> int:
+    root = ensure_root(Path(args.root))
+    entry = close_followup_image(root, args.image, args.note)
+    print(f"已关闭待核对状态：{entry['image_id']}（{entry['note']}）")
     return 0
 
 
 def cmd_rebuild(args: argparse.Namespace) -> int:
     root = ensure_root(Path(args.root))
-    result = database_rebuild(root)
+    result = database_rebuild(root, write_report=not args.no_report)
     print(f"已从不可变分析记录重建索引：{result['batches']} 个批次，{result['questions']} 道题。")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="孩子本地学习档案：扫描照片、验证和保存大模型分析；此工具不自动识图或批改。"
+        description="孩子本地学习档案：扫描照片、验证和保存大模型分析、聚合长期摘要；此工具不自动识图或批改。"
     )
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[3]), help="照片根目录")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    scan = subparsers.add_parser("scan", help="只读扫描科目/日期目录并更新 manifest")
+    scan = subparsers.add_parser("scan", help="只读增量扫描科目/日期目录并更新 manifest（未变更文件复用缓存哈希）")
     scan.add_argument("--subject")
     scan.add_argument("--date", help="YYYY-MM-DD")
+    scan.add_argument("--full-verify", action="store_true", help="忽略 stat 缓存，强制全量重算 SHA-256")
     scan.add_argument("--json", action="store_true")
     scan.set_defaults(func=cmd_scan)
 
@@ -1080,15 +1551,30 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("file")
     validate.set_defaults(func=cmd_validate)
 
-    ingest = subparsers.add_parser("ingest", help="验证并不可变地保存分析 JSON")
+    ingest = subparsers.add_parser("ingest", help="验证并不可变地按年份保存分析 JSON")
     ingest.add_argument("file")
+    ingest.add_argument("--no-report", action="store_true", help="仅入库留存，不立即刷新 Markdown 报告")
     ingest.set_defaults(func=cmd_ingest)
 
-    report = subparsers.add_parser("report", help="从已存档模型分析生成 Markdown 摘要")
+    report = subparsers.add_parser("report", help="从已存档模型分析生成 Markdown 摘要（默认同步写入可见目录）")
     report.add_argument("--output")
+    report.add_argument("--no-visible-mirror", action="store_true", help="仅写入 .study/reports/，不写入可见目录")
     report.set_defaults(func=cmd_report)
 
+    summary = subparsers.add_parser("summary", help="本地聚合紧凑学情摘要 JSON（防多年历史撑爆大模型上下文）")
+    summary.add_argument("--subject")
+    summary.add_argument("--since", help="YYYY-MM-DD，只统计该归档日期及之后的批次")
+    summary.add_argument("--weeks", type=int, default=8, help="错因周矩阵保留最近多少个活跃周（默认 8）")
+    summary.add_argument("--json", action="store_true")
+    summary.set_defaults(func=cmd_summary)
+
+    close_fu = subparsers.add_parser("close-followup", help="将已解决或家长决定跳过的 needs_followup 照片关闭为 reviewed")
+    close_fu.add_argument("--image", required=True, help="image_id、完整 SHA-256 或相对路径")
+    close_fu.add_argument("--note", default="家长确认关闭待核对状态", help="关闭说明")
+    close_fu.set_defaults(func=cmd_close_followup)
+
     rebuild = subparsers.add_parser("rebuild", help="从 manifest 和不可变记录重建 SQLite 投影")
+    rebuild.add_argument("--no-report", action="store_true", help="仅重建索引，不立即重写报告")
     rebuild.set_defaults(func=cmd_rebuild)
 
     return parser

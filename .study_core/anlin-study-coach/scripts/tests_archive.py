@@ -246,6 +246,209 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(archive.ArchiveError):
             archive.normalize_and_validate_record(self.root, record)
 
+    def test_stat_fast_path_reuses_hash_and_full_verify_rehashes(self) -> None:
+        minimal_record(self.root)
+        first = archive.scan_archive(self.root)
+        self.assertEqual(first["hashed_paths"], 1)
+        self.assertEqual(first["hash_reused_paths"], 0)
+        second = archive.scan_archive(self.root)
+        self.assertEqual(second["hashed_paths"], 0)
+        self.assertEqual(second["hash_reused_paths"], 1)
+        verified = archive.scan_archive(self.root, full_verify=True)
+        self.assertEqual(verified["hashed_paths"], 1)
+        self.assertEqual(verified["hash_reused_paths"], 0)
+
+    def test_year_grouped_photo_directory_year_bucket_and_reserved_output_dir(self) -> None:
+        nested = self.root / "科学" / "2027" / "20270905" / "lab.jpg"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_bytes(b"science-lab-photo")
+        # Reserved visible output dir must never be scanned as a subject even if it contains dated folders
+        ignored = self.root / archive.VISIBLE_OUTPUT_DIR / "20270905" / "preview.png"
+        ignored.parent.mkdir(parents=True, exist_ok=True)
+        ignored.write_bytes(b"not-a-subject-photo")
+
+        scanned = archive.scan_archive(self.root)
+        self.assertEqual(scanned["unique_images"], 1)
+        self.assertEqual(scanned["images"][0]["subject"], "科学")
+        self.assertEqual(scanned["images"][0]["archive_date"], "2027-09-05")
+
+        record = {
+            "schema_version": 1,
+            "batch_id": "sci-2027-09-05",
+            "analyzed_on": "2027-09-06",
+            "subject": "科学",
+            "archive_dates": ["2027-09-05"],
+            "coverage_note": "初一科学实验作业",
+            "images": [{"rel_path": "科学/2027/20270905/lab.jpg", "processing_status": "reviewed", "note": "清晰"}],
+            "questions": [
+                {
+                    "question_id": "q1",
+                    "source_paths": ["科学/2027/20270905/lab.jpg"],
+                    "locator": "第1题",
+                    "stem": "电路串联识别",
+                    "initial_answer": "串联",
+                    "teacher_mark": "√",
+                    "correction": None,
+                    "answer_status": "original_visible",
+                    "verdict": "correct",
+                    "correct_answer": "串联",
+                    "reasoning": "正确",
+                    "knowledge_points": ["串并联电路"],
+                    "error_types": [],
+                    "confidence": "high",
+                    "evidence_note": "清晰",
+                    "review_required": False,
+                }
+            ],
+            "observations": [],
+            "followups": [],
+        }
+        res = archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record))
+        self.assertEqual(res["record_path"], self.root / ".study" / "records" / "2027" / "sci-2027-09-05.json")
+        self.assertTrue(res["record_path"].exists())
+
+    def test_cold_archived_year_prevents_missing_alerts_and_keeps_history(self) -> None:
+        record = minimal_record(self.root)
+        archive.scan_archive(self.root)
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record))
+        profile_path = self.root / ".study" / "profile.json"
+        profile_path.write_text(json.dumps({"cold_archived_years": ["2026"]}, ensure_ascii=False), encoding="utf-8")
+        (self.root / "数学" / "20260601" / "page.jpg").unlink()
+        after = archive.scan_archive(self.root)
+        self.assertEqual(after["missing_paths"], 0)
+        self.assertEqual(after["cold_archived_paths"], 1)
+        summary = archive.build_summary(self.root, subject="数学")
+        self.assertEqual(summary["scope"]["filtered_batches"], 1)
+        self.assertEqual(summary["queue_status"]["cold_archived_paths"], 1)
+
+    def test_close_followup_resolves_without_new_batch(self) -> None:
+        record = minimal_record(self.root)
+        archive.scan_archive(self.root)
+        record["images"][0]["processing_status"] = "needs_followup"
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record))
+        self.assertEqual(next(iter(archive.indexed_images(self.root).values()))["state"], "needs_followup")
+        archive.close_followup_image(self.root, "数学/20260601/page.jpg", "家长确认跳过此模糊页")
+        self.assertEqual(next(iter(archive.indexed_images(self.root).values()))["state"], "reviewed")
+
+    def test_ingest_no_report_and_visible_report_mirror(self) -> None:
+        record = minimal_record(self.root)
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, record), write_report=False)
+        self.assertFalse((self.root / ".study" / "reports" / "learning-report.md").exists())
+        self.assertFalse((self.root / archive.VISIBLE_OUTPUT_DIR / "learning-report.md").exists())
+        written = archive.write_report_outputs(self.root, include_visible=True)
+        self.assertTrue(written["internal"].exists())
+        self.assertTrue(written["visible"].exists())
+        visible_text = written["visible"].read_text(encoding="utf-8")
+        self.assertIn("](<../数学/20260601/page.jpg>)", visible_text)
+
+    def test_build_summary_aggregates_trends_errors_and_doubtful_items(self) -> None:
+        # Batch 1: 1 blank error on KP-A, 1 correct on KP-B
+        b1 = minimal_record(self.root, batch_id="math-2026-06-01")
+        b1["questions"] = [
+            {
+                "question_id": "q1",
+                "source_paths": ["数学/20260601/page.jpg"],
+                "locator": "第1题",
+                "stem": "空白应用题",
+                "initial_answer": None,
+                "teacher_mark": None,
+                "correction": None,
+                "answer_status": "not_answered",
+                "verdict": "incorrect",
+                "correct_answer": "30",
+                "reasoning": "空白判错",
+                "knowledge_points": ["单位1应用题"],
+                "error_types": ["未作答/不会做"],
+                "confidence": "high",
+                "evidence_note": "空白",
+                "review_required": False,
+            },
+            {
+                "question_id": "q2",
+                "source_paths": ["数学/20260601/page.jpg"],
+                "locator": "第2题",
+                "stem": "小数简算1",
+                "initial_answer": "10",
+                "teacher_mark": "√",
+                "correction": None,
+                "answer_status": "original_visible",
+                "verdict": "correct",
+                "correct_answer": "10",
+                "reasoning": "正确",
+                "knowledge_points": ["小数简算"],
+                "error_types": [],
+                "confidence": "high",
+                "evidence_note": "清晰",
+                "review_required": False,
+            },
+        ]
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, b1), write_report=False)
+
+        # Batch 2: 1 correct on KP-B (now mastered), 1 doubtful on KP-C
+        img2 = self.root / "数学" / "20260608" / "page2.jpg"
+        img2.parent.mkdir(parents=True, exist_ok=True)
+        img2.write_bytes(b"page2-bytes")
+        b2 = {
+            "schema_version": 1,
+            "batch_id": "math-2026-06-08",
+            "analyzed_on": "2026-06-08",
+            "subject": "数学",
+            "archive_dates": ["2026-06-08"],
+            "coverage_note": "第2周",
+            "images": [{"rel_path": "数学/20260608/page2.jpg", "processing_status": "needs_followup", "note": "含模糊题"}],
+            "questions": [
+                {
+                    "question_id": "q1",
+                    "source_paths": ["数学/20260608/page2.jpg"],
+                    "locator": "第1题",
+                    "stem": "小数简算2",
+                    "initial_answer": "20",
+                    "teacher_mark": "√",
+                    "correction": None,
+                    "answer_status": "original_visible",
+                    "verdict": "correct",
+                    "correct_answer": "20",
+                    "reasoning": "正确",
+                    "knowledge_points": ["小数简算"],
+                    "error_types": [],
+                    "confidence": "high",
+                    "evidence_note": "清晰",
+                    "review_required": False,
+                },
+                {
+                    "question_id": "q2",
+                    "source_paths": ["数学/20260608/page2.jpg"],
+                    "locator": "第2题",
+                    "stem": "模糊圆周长",
+                    "initial_answer": None,
+                    "teacher_mark": "？",
+                    "correction": None,
+                    "answer_status": "ambiguous",
+                    "verdict": "uncertain",
+                    "correct_answer": "25.7",
+                    "reasoning": "涂改模糊",
+                    "knowledge_points": ["圆的周长"],
+                    "error_types": [],
+                    "confidence": "low",
+                    "evidence_note": "涂改遮挡",
+                    "review_required": True,
+                },
+            ],
+            "observations": [],
+            "followups": [],
+        }
+        archive.persist_record(self.root, archive.normalize_and_validate_record(self.root, b2), write_report=False)
+
+        summary = archive.build_summary(self.root, subject="数学", weeks=8)
+        self.assertEqual(summary["totals"]["correct"], 2)
+        self.assertEqual(summary["totals"]["incorrect"], 1)
+        self.assertEqual(summary["totals"]["blank_as_incorrect"], 1)
+        self.assertEqual(summary["totals"]["doubtful_items"], 1)
+        self.assertIn("小数简算", summary["mastered_kps_excluded_by_default"])
+        self.assertEqual(summary["weekly_error_matrix"]["error_series"]["未作答/不会做"], [1])
+        self.assertEqual(len(summary["active_mistakes_by_kp"]), 1)
+        self.assertEqual(summary["active_mistakes_by_kp"][0]["knowledge_point"], "单位1应用题")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
