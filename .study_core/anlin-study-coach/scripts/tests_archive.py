@@ -527,6 +527,66 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(archive.ArchiveError):
             archive.normalize_and_validate_record(self.root, record)
 
+    def test_dynamic_mastery_difficulty_stratification_and_ceiling_caps(self) -> None:
+        # 1. Passing ONLY L1 drills (even 100%) MUST cap at 75% because L2+ are unverified.
+        l1_only = archive.compute_dynamic_mastery_score(
+            [{"date": "2026-12-20", "val": 1, "difficulty_level": "L1"} for _ in range(10)],
+            reference_date="2026-12-20",
+        )
+        self.assertEqual(l1_only["raw_tier_score"], 100)
+        self.assertEqual(l1_only["dynamic_score"], 75)
+        self.assertTrue(l1_only["capped_by_unverified_tier"])
+        self.assertEqual(l1_only["highest_verified_tier"], "L1")
+
+        # 2. Acing L1-L3 and missing an L4 bonus keeps dynamic score high (90%), not collapsed.
+        l4_bonus_miss = archive.compute_dynamic_mastery_score(
+            [
+                {"date": "2026-12-20", "val": 1, "difficulty_level": "L1"},
+                {"date": "2026-12-20", "val": 1, "difficulty_level": "L2"},
+                {"date": "2026-12-20", "val": 1, "difficulty_level": "L3"},
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L4"},
+            ],
+            reference_date="2026-12-20",
+        )
+        self.assertEqual(l4_bonus_miss["dynamic_score"], 90)
+        self.assertFalse(l4_bonus_miss["capped_by_unverified_tier"])
+        self.assertEqual(l4_bonus_miss["highest_verified_tier"], "L4")
+
+    def test_dynamic_mastery_recency_decay_and_superseded_recovery(self) -> None:
+        # Early mistakes 25-30 days ago followed by recent L2 passes dynamically recover much higher than flat 50%.
+        recovering = archive.compute_dynamic_mastery_score(
+            [
+                {"date": "2026-11-20", "val": 0, "difficulty_level": "L2"},
+                {"date": "2026-11-22", "val": 0, "difficulty_level": "L2"},
+                {"date": "2026-11-25", "val": 0, "difficulty_level": "L2"},
+                {"date": "2026-12-18", "val": 1, "difficulty_level": "L2"},
+                {"date": "2026-12-19", "val": 1, "difficulty_level": "L2"},
+                {"date": "2026-12-20", "val": 1, "difficulty_level": "L2"},
+            ],
+            reference_date="2026-12-20",
+            superseded_max_rank=2,
+            superseded_before_date="2026-12-20",
+        )
+        self.assertEqual(recovering["flat_accuracy"], 50)
+        self.assertEqual(recovering["superseded_error_count"], 3)
+        self.assertGreaterEqual(recovering["raw_tier_score"], 90)
+        self.assertEqual(recovering["dynamic_score"], 88)  # capped at L2 max 88%
+
+        # Conversely, recent mistakes after old passes pull dynamic mastery DOWN well below flat 50%.
+        slipping = archive.compute_dynamic_mastery_score(
+            [
+                {"date": "2026-11-20", "val": 1, "difficulty_level": "L2"},
+                {"date": "2026-11-22", "val": 1, "difficulty_level": "L2"},
+                {"date": "2026-11-25", "val": 1, "difficulty_level": "L2"},
+                {"date": "2026-12-18", "val": 0, "difficulty_level": "L2"},
+                {"date": "2026-12-19", "val": 0, "difficulty_level": "L2"},
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L2"},
+            ],
+            reference_date="2026-12-20",
+        )
+        self.assertEqual(slipping["flat_accuracy"], 50)
+        self.assertLessEqual(slipping["dynamic_score"], 20)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -40,6 +40,10 @@ DIFFICULTY_LABELS = {
     "L3": "L3 校内拉分",
     "L4": "L4 思维拓展",
 }
+DYNAMIC_HALF_LIFE_DAYS = 10.0
+DYNAMIC_TIER_WEIGHTS = {"L1": 0.25, "L2": 0.45, "L3": 0.20, "L4": 0.10}
+DYNAMIC_TIER_CAPS = {"L1": 75, "L2": 88, "L3": 95, "L4": 100}
+SUPERSEDED_ERROR_FACTOR = 0.25
 CONFIDENCE = {"high", "medium", "low"}
 PROCESSING = {"reviewed", "needs_followup"}
 OBSERVATION_STRENGTH = {"single_observation", "repeated_in_batch", "cross_date"}
@@ -1302,6 +1306,151 @@ def classify_tiered_mastery(valid_attempts: list[dict[str, Any]]) -> dict[str, A
     }
 
 
+def compute_dynamic_mastery_score(
+    valid_attempts: list[dict[str, Any]],
+    reference_date: str | None = None,
+    superseded_max_rank: int | None = None,
+    superseded_before_date: str | None = None,
+    half_life_days: float = DYNAMIC_HALF_LIFE_DAYS,
+) -> dict[str, Any]:
+    """Compute recency-decayed × L1–L4 difficulty-stratified dynamic mastery score.
+
+    Does NOT separate homework vs. exam papers: every daily dated photo contributes
+    through two explicit factors:
+      1. Recency decay (exponential half-life, default 10 days) + superseded-error
+         dampening (×0.25) once a knowledge point dynamically flips to mastered at >= tier.
+      2. Difficulty stratification across L1 (25%), L2 (45%), L3 (20%), L4 (10%),
+         where higher-tier passes validate missing lower tiers, and unverified higher
+         tiers enforce a ceiling cap (L1-only ≤ 75%, up to L2 ≤ 88%, up to L3 ≤ 95%, L4 ≤ 100%)
+         so easy L1 drills never masquerade as full mastery and L4 bonus misses never
+         collapse an otherwise solid L1–L3 foundation.
+    """
+    if not valid_attempts:
+        return {
+            "n": 0,
+            "dynamic_score": None,
+            "raw_tier_score": None,
+            "flat_accuracy": None,
+            "highest_verified_tier": None,
+            "capped_by_unverified_tier": False,
+            "ceiling_cap": None,
+            "superseded_error_count": 0,
+            "tier_dynamic_rates": {},
+            "early_vs_recent": None,
+        }
+
+    ref_dt = date.fromisoformat(reference_date) if reference_date else max(
+        date.fromisoformat(a["date"]) for a in valid_attempts
+    )
+
+    tiers: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
+    superseded_count = 0
+    for a in valid_attempts:
+        att_dt = date.fromisoformat(a["date"])
+        days_ago = max(0, (ref_dt - att_dt).days)
+        weight = 0.5 ** (days_ago / half_life_days)
+        val = 1.0 if int(a["val"]) == 1 else 0.0
+        raw_tier = a.get("difficulty_level")
+        tier_key = raw_tier if raw_tier in DIFFICULTY_RANK else "UNTAGGED"
+        q_rank = DIFFICULTY_RANK.get(tier_key, 2)
+        if (
+            val == 0.0
+            and superseded_max_rank is not None
+            and superseded_before_date is not None
+            and a["date"] < superseded_before_date
+            and q_rank <= superseded_max_rank
+        ):
+            weight *= SUPERSEDED_ERROR_FACTOR
+            superseded_count += 1
+        elif val == 0.0 and a.get("_superseded"):
+            weight *= SUPERSEDED_ERROR_FACTOR
+            superseded_count += 1
+        tiers[tier_key].append((weight, val, a["date"]))
+
+    tagged_present = [t for t in DIFFICULTY_LEVELS if t in tiers]
+    eff: dict[str, float] = {}
+    tier_dynamic_rates: dict[str, dict[str, Any]] = {}
+
+    for t in DIFFICULTY_LEVELS:
+        if t in tiers:
+            arr = tiers[t]
+            sw = sum(x[0] for x in arr)
+            rate = sum(x[0] * x[1] for x in arr) / sw if sw > 0 else 0.0
+            eff[t] = rate
+            tier_dynamic_rates[t] = {
+                "correct": int(sum(x[1] for x in arr)),
+                "n": len(arr),
+                "dynamic_pct": round(rate * 100),
+            }
+
+    if "UNTAGGED" in tiers:
+        target_t = "L1" if tagged_present == ["L1"] else "L2"
+        combined = tiers.get(target_t, []) + tiers["UNTAGGED"]
+        sw = sum(x[0] for x in combined)
+        eff[target_t] = sum(x[0] * x[1] for x in combined) / sw if sw > 0 else 0.0
+        u_arr = tiers["UNTAGGED"]
+        u_sw = sum(x[0] for x in u_arr)
+        tier_dynamic_rates["UNTAGGED"] = {
+            "correct": int(sum(x[1] for x in u_arr)),
+            "n": len(u_arr),
+            "dynamic_pct": round((sum(x[0] * x[1] for x in u_arr) / u_sw * 100) if u_sw > 0 else 0.0),
+        }
+
+    # Higher-tier verified mastery validates missing lower tiers
+    if "L1" not in eff:
+        for ht in ("L2", "L3", "L4"):
+            if ht in eff:
+                eff["L1"] = eff[ht]
+                break
+    if "L2" not in eff and ("L3" in eff or "L4" in eff):
+        eff["L2"] = eff.get("L3", eff.get("L4", 0.0))
+
+    used_w = sum(DYNAMIC_TIER_WEIGHTS[t] for t in eff)
+    raw_score = (sum(DYNAMIC_TIER_WEIGHTS[t] * eff[t] for t in eff) / used_w * 100.0) if used_w > 0 else 0.0
+
+    highest_verified = max(tagged_present, key=lambda x: DIFFICULTY_RANK[x]) if tagged_present else "L2"
+    cap = DYNAMIC_TIER_CAPS[highest_verified]
+    raw_int = round(raw_score)
+    dynamic_score = min(raw_int, cap)
+    was_capped = raw_int > cap
+
+    # Early vs recent 7-day trajectory
+    cutoff_ord = ref_dt.toordinal() - 7
+    rec_items = [a for a in valid_attempts if date.fromisoformat(a["date"]).toordinal() >= cutoff_ord]
+    old_items = [a for a in valid_attempts if date.fromisoformat(a["date"]).toordinal() < cutoff_ord]
+    early_vs_recent = None
+    if rec_items and old_items:
+        early_pct = round(sum(1 for a in old_items if int(a["val"]) == 1) / len(old_items) * 100)
+        recent_pct = round(sum(1 for a in rec_items if int(a["val"]) == 1) / len(rec_items) * 100)
+        diff_p = recent_pct - early_pct
+        if diff_p >= 12:
+            label = f"近期回升（前期 {early_pct}% → 近7天 {recent_pct}%）"
+        elif diff_p <= -12:
+            label = f"近期回落（前期 {early_pct}% → 近7天 {recent_pct}%）"
+        else:
+            label = f"近7天 {recent_pct}%（前期 {early_pct}%）"
+        early_vs_recent = {
+            "early_pct": early_pct,
+            "recent_7d_pct": recent_pct,
+            "delta_pt": diff_p,
+            "label": label,
+        }
+
+    flat_ok = sum(1 for a in valid_attempts if int(a["val"]) == 1)
+    return {
+        "n": len(valid_attempts),
+        "dynamic_score": dynamic_score,
+        "raw_tier_score": raw_int,
+        "flat_accuracy": round(flat_ok / len(valid_attempts) * 100),
+        "highest_verified_tier": highest_verified,
+        "capped_by_unverified_tier": was_capped,
+        "ceiling_cap": cap,
+        "superseded_error_count": superseded_count,
+        "tier_dynamic_rates": tier_dynamic_rates,
+        "early_vs_recent": early_vs_recent,
+    }
+
+
 def build_summary(
     root: Path,
     subject: str | None = None,
@@ -1411,6 +1560,14 @@ def build_summary(
     pending_tier_upgrade_kps: list[dict[str, Any]] = []
     advancement_kps: list[dict[str, Any]] = []
 
+    latest_date_by_subject: dict[str, str] = {}
+    for (kp_subject, _), attempts in kp_buckets.items():
+        for a in attempts:
+            if a["val"] in {0, 1}:
+                prev = latest_date_by_subject.get(kp_subject)
+                if prev is None or a["date"] > prev:
+                    latest_date_by_subject[kp_subject] = a["date"]
+
     for (kp_subject, kp_name), attempts in sorted(kp_buckets.items(), key=lambda kv: (kv[0][0], kv[0][1])):
         valid_attempts = [a for a in attempts if a["val"] in {0, 1}]
         valid_seq = [int(a["val"]) for a in valid_attempts]
@@ -1419,6 +1576,17 @@ def build_summary(
         recent_slice = attempts[-8:]
         tiered = classify_tiered_mastery(valid_attempts)
         candidate_trend = tiered["candidate_trend"]
+        sup_rank = None
+        sup_before = None
+        if candidate_trend == "趋向掌握" and valid_attempts:
+            sup_rank = DIFFICULTY_RANK.get(tiered["highest_mastered_tier"], 2)
+            sup_before = valid_attempts[-1]["date"]
+        dynamic_mastery = compute_dynamic_mastery_score(
+            valid_attempts,
+            reference_date=latest_date_by_subject.get(kp_subject),
+            superseded_max_rank=sup_rank,
+            superseded_before_date=sup_before,
+        )
         mistakes = [a for a in valid_attempts if a["val"] == 0]
         blank_mistakes = [a for a in mistakes if a["is_blank"]]
         err_counter = Counter(err for m in mistakes for err in (m["error_types"] or (["未作答/不会做"] if m["is_blank"] else [])))
@@ -1433,6 +1601,7 @@ def build_summary(
             "blocking_tier": tiered["blocking_tier"],
             "tier_mastery": tiered["tier_mastery"],
             "tier_breakdown": tiered["tier_breakdown"],
+            "dynamic_mastery": dynamic_mastery,
             "recent_seq": [a["val"] for a in recent_slice],
             "recent_tiers": [a["difficulty_level"] for a in recent_slice],
             "recent_dates": [a["date"] for a in recent_slice],
@@ -1539,6 +1708,13 @@ def build_summary(
             "merged_reanalysis": reanalysis_count,
         },
         "profile": read_profile(root),
+        "dynamic_scoring_model": {
+            "mixed_daily_upload_unified": True,
+            "half_life_days": DYNAMIC_HALF_LIFE_DAYS,
+            "superseded_error_factor": SUPERSEDED_ERROR_FACTOR,
+            "tier_weights": DYNAMIC_TIER_WEIGHTS,
+            "tier_caps": DYNAMIC_TIER_CAPS,
+        },
         "totals": {
             "eligible_independent_attempts": total_eligible_correct + total_eligible_incorrect,
             "correct": total_eligible_correct,
