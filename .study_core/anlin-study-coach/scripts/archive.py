@@ -44,6 +44,22 @@ DYNAMIC_HALF_LIFE_DAYS = 10.0
 DYNAMIC_TIER_WEIGHTS = {"L1": 0.25, "L2": 0.45, "L3": 0.20, "L4": 0.10}
 DYNAMIC_TIER_CAPS = {"L1": 75, "L2": 88, "L3": 95, "L4": 100}
 SUPERSEDED_ERROR_FACTOR = 0.25
+LADDER_HALF_LIFE_DAYS = 14.0
+CORRECT_RECENCY_FLOOR = 0.40
+ERROR_SEVERITY_CREDITS = {
+    "ok": 1.0,
+    "mild": 0.75,
+    "mod": 0.50,
+    "heavy": 0.15,
+    "blank": 0.0,
+}
+ERROR_SEVERITY_LABELS = {
+    "ok": "做对（计 1.00）",
+    "mild": "轻度笔误（计 0.75）",
+    "mod": "审题/规范（计 0.50）",
+    "heavy": "概念/语法错（计 0.15）",
+    "blank": "空白/不会（计 0.00）",
+}
 CONFIDENCE = {"high", "medium", "low"}
 PROCESSING = {"reviewed", "needs_followup"}
 OBSERVATION_STRENGTH = {"single_observation", "repeated_in_batch", "cross_date"}
@@ -1451,6 +1467,266 @@ def compute_dynamic_mastery_score(
     }
 
 
+def classify_error_severity(attempt: dict[str, Any]) -> tuple[float, str, str]:
+    """Classify an eligible first attempt into 5 error-severity credit levels for mastery ladder estimation.
+
+    Note: Blank questions and minor typos ALWAYS remain strict mistakes in error lists, drill-downs,
+    and practice composition pools. Partial credit is used ONLY inside the 4-tier mastery ladder so
+    minor copy/spelling slips do not masquerade as missing foundational concepts.
+    """
+    val = attempt.get("val")
+    verdict = attempt.get("verdict")
+    if (val is not None and int(val) == 1) or verdict == "correct":
+        return ERROR_SEVERITY_CREDITS["ok"], "ok", ERROR_SEVERITY_LABELS["ok"]
+
+    err_list = attempt.get("error_types") or []
+    err_str = " ".join(str(e) for e in err_list)
+    answer_status = str(attempt.get("answer_status") or "")
+    status_conf = str(attempt.get("status_conf") or "")
+
+    if (
+        attempt.get("is_blank")
+        or answer_status == "not_answered"
+        or verdict == "not_answered"
+        or "空白" in status_conf
+        or "未作答" in err_str
+        or any(k in err_str for k in ("未用容斥差不变", "未用r²整体代换"))
+    ):
+        return ERROR_SEVERITY_CREDITS["blank"], "blank", ERROR_SEVERITY_LABELS["blank"]
+
+    mild_keywords = (
+        "抄错数字",
+        "抄写/作答分子分母",
+        "等号与约等号",
+        "可除尽小数",
+        "小数点移位",
+        "加法进位",
+        "约分",
+        "多位数大小比较",
+        "减法计算",
+        "词组连写",
+        "复合词分写",
+        "字母顺序",
+        "词内字母增漏",
+        "笔误",
+        "抄写失误",
+    )
+    concept_blockers = (
+        "折扣公式与利润计算基准混淆",
+        "圆面积公式与周长公式混淆",
+    )
+    if any(k in err_str for k in mild_keywords) and not any(b in err_str for b in concept_blockers):
+        return ERROR_SEVERITY_CREDITS["mild"], "mild", ERROR_SEVERITY_LABELS["mild"]
+
+    mod_keywords = (
+        "审题",
+        "漏答",
+        "说理过程缺少",
+        "漏填表格",
+        "多条件分类",
+        "统计表汇总",
+        "漏写关键动作",
+        "遗漏关键证据",
+        "未按本周词表",
+        "词表目标词",
+        "未按仿写要求",
+        "漏写单位",
+        "格式规范",
+    )
+    if any(k in err_str for k in mod_keywords):
+        return ERROR_SEVERITY_CREDITS["mod"], "mod", ERROR_SEVERITY_LABELS["mod"]
+
+    return ERROR_SEVERITY_CREDITS["heavy"], "heavy", ERROR_SEVERITY_LABELS["heavy"]
+
+
+def compute_four_tier_ladder(
+    valid_attempts: list[dict[str, Any]],
+    reference_date: str | None = None,
+    superseded_max_rank: int | None = None,
+    superseded_before_date: str | None = None,
+    half_life_days: float = LADDER_HALF_LIFE_DAYS,
+) -> dict[str, Any]:
+    """Compute the 4-tier difficulty ladder (L1 -> L4, 0.0-4.0 scale) with error-severity weighting.
+
+    Combines four factors in a single parent-readable 0.0-4.0 stage ladder:
+      1. Progressive tiers L1-L4: untested higher tiers stay visibly empty (never guessed).
+      2. Error-severity partial credit (ok 1.00 / mild 0.75 / mod 0.50 / heavy 0.15 / blank 0.00).
+      3. Evidence-strength saturation Ne/(Ne + k_ev): naturally separates small-sample 0-error
+         accumulation (sky blue) from high-volume proven mastery (green) without arbitrary cutoffs.
+      4. Recency decay (14d half-life + 0.40 floor on passes + x0.25 dampening on superseded errors).
+    """
+    if not valid_attempts:
+        return {
+            "level": None,
+            "segs": [],
+            "sev": {"blank": 0, "heavy": 0, "mod": 0, "mild": 0},
+            "sampleN": 0,
+            "correctN": 0,
+            "superseded_error_count": 0,
+            "inlineBadge": None,
+            "tierChips": [],
+            "trendDir": None,
+            "trendLabel": None,
+        }
+
+    ref_dt = (
+        date.fromisoformat(reference_date)
+        if reference_date
+        else max(date.fromisoformat(a["date"]) for a in valid_attempts)
+    )
+    tagged = {a.get("difficulty_level") for a in valid_attempts if a.get("difficulty_level") in DIFFICULTY_RANK}
+    untagged_target = "L1" if tagged == {"L1"} else "L2"
+
+    n_w: dict[str, float] = defaultdict(float)
+    s_w: dict[str, float] = defaultdict(float)
+    tier_stats: dict[str, list[Any]] = defaultdict(lambda: [0.0, 0.0, 0, 0])  # [sw, scred, ok, n]
+    sev_counts: Counter[str] = Counter()
+    superseded_count = 0
+
+    for a in valid_attempts:
+        att_dt = date.fromisoformat(a["date"])
+        days_ago = max(0, (ref_dt - att_dt).days)
+        w = 0.5 ** (days_ago / half_life_days)
+        cred, sev_key, _ = classify_error_severity(a)
+        sev_counts[sev_key] += 1
+        raw_t = a.get("difficulty_level") if a.get("difficulty_level") in DIFFICULTY_RANK else "UNTAGGED"
+        eff_t = raw_t if raw_t in DIFFICULTY_RANK else untagged_target
+        q_rank = DIFFICULTY_RANK.get(eff_t, 2)
+
+        is_ok = (a.get("val") is not None and int(a["val"]) == 1) or a.get("verdict") == "correct"
+        if is_ok:
+            w = max(CORRECT_RECENCY_FLOOR, w)
+        else:
+            is_sup = bool(a.get("_superseded")) or (
+                superseded_max_rank is not None
+                and superseded_before_date is not None
+                and a["date"] < superseded_before_date
+                and q_rank <= superseded_max_rank
+            )
+            if is_sup:
+                w *= SUPERSEDED_ERROR_FACTOR
+                superseded_count += 1
+
+        n_w[eff_t] += w
+        s_w[eff_t] += w * cred
+        st = tier_stats[raw_t]
+        st[0] += w
+        st[1] += w * cred
+        st[2] += 1 if is_ok else 0
+        st[3] += 1
+
+    # Higher-tier evidence validates lower tiers downward
+    ne = {
+        "L1": n_w["L1"] + 0.8 * n_w["L2"] + 0.6 * n_w["L3"] + 0.4 * n_w["L4"],
+        "L2": n_w["L2"] + 0.8 * n_w["L3"] + 0.6 * n_w["L4"],
+        "L3": n_w["L3"] + 0.8 * n_w["L4"],
+        "L4": n_w["L4"],
+    }
+    se = {
+        "L1": s_w["L1"] + 0.8 * s_w["L2"] + 0.6 * s_w["L3"] + 0.4 * s_w["L4"],
+        "L2": s_w["L2"] + 0.8 * s_w["L3"] + 0.6 * s_w["L4"],
+        "L3": s_w["L3"] + 0.8 * s_w["L4"],
+        "L4": s_w["L4"],
+    }
+
+    def calc_seg(t: str, k_ev: float, floor_q: float = 0.10) -> float:
+        if ne[t] <= 0:
+            return 0.0
+        q = se[t] / ne[t]
+        ev = ne[t] / (ne[t] + k_ev)
+        return max(0.0, min(1.0, ((q - floor_q) / (1.0 - floor_q)) * ev))
+
+    s1 = calc_seg("L1", 0.8, 0.0)
+    q1 = (se["L1"] / ne["L1"]) if ne["L1"] > 0 else 0.0
+    s2 = calc_seg("L2", 2.0, 0.10) * min(1.0, q1 / 0.70)
+    q2 = (se["L2"] / ne["L2"]) if ne["L2"] > 0 else 0.0
+    s3 = calc_seg("L3", 2.0, 0.10) * min(1.0, q2 / 0.65)
+    q3 = (se["L3"] / ne["L3"]) if ne["L3"] > 0 else 0.0
+    s4 = calc_seg("L4", 1.8, 0.10) * min(1.0, q3 / 0.60)
+    q4 = (se["L4"] / ne["L4"]) if ne["L4"] > 0 else 0.0
+    total = round(s1 + s2 + s3 + s4, 1)
+
+    correct_n = sum(
+        1 for a in valid_attempts if (a.get("val") is not None and int(a["val"]) == 1) or a.get("verdict") == "correct"
+    )
+    has_err = correct_n < len(valid_attempts)
+
+    def make_seg(t: str, s_val: float, q_val: float) -> dict[str, Any]:
+        direct = tier_stats.get(t)
+        direct_n = direct[3] if direct else 0
+        direct_ok = direct[2] if direct else 0
+        tier_pure_ok = (direct_ok == direct_n) if direct_n > 0 else (not has_err)
+        return {
+            "t": t,
+            "v": round(s_val * 100),
+            "acc": round(q_val * 100),
+            "tested": ne[t] > 0,
+            "directN": direct_n,
+            "pureOk": tier_pure_ok and ne[t] > 0,
+        }
+
+    segs = [
+        make_seg("L1", s1, q1),
+        make_seg("L2", s2, q2),
+        make_seg("L3", s3, q3),
+        make_seg("L4", s4, q4),
+    ]
+
+    cutoff_ord = ref_dt.toordinal() - 7
+    rec_items = [a for a in valid_attempts if date.fromisoformat(a["date"]).toordinal() >= cutoff_ord]
+    old_items = [a for a in valid_attempts if date.fromisoformat(a["date"]).toordinal() < cutoff_ord]
+    trend_dir = None
+    trend_label = None
+    if rec_items and old_items:
+        ep = round(sum(1 for a in old_items if int(a.get("val", 0)) == 1) / len(old_items) * 100)
+        rp = round(sum(1 for a in rec_items if int(a.get("val", 0)) == 1) / len(rec_items) * 100)
+        if rp - ep >= 10:
+            trend_dir, trend_label = "up", f"📈 近期回升 {ep}%→{rp}%"
+        elif rp - ep <= -10:
+            trend_dir, trend_label = "down", f"📉 近期回落 {ep}%→{rp}%"
+
+    heavy_blank = sev_counts["heavy"] + sev_counts["blank"]
+    if not has_err:
+        inline_badge = {"k": "blue", "t": "0 错 · 全对"}
+    elif heavy_blank == 0:
+        inline_badge = {"k": "ok", "t": "0 概念错"}
+    elif trend_dir == "up":
+        inline_badge = {"k": "up", "t": "📈 近期回升"}
+    elif trend_dir == "down":
+        inline_badge = {"k": "down", "t": "📉 近期回落"}
+    else:
+        inline_badge = None
+
+    chips: list[dict[str, Any]] = []
+    for t in DIFFICULTY_LEVELS:
+        if t in tier_stats:
+            sw, scred, ok, n = tier_stats[t]
+            chips.append({"t": t, "lbl": t, "pct": round(scred / sw * 100) if sw > 0 else 0, "ok": ok, "n": n, "err": n - ok})
+        else:
+            chips.append({"t": t, "lbl": t, "pct": None, "ok": 0, "n": 0, "err": 0})
+    if "UNTAGGED" in tier_stats:
+        sw, scred, ok, n = tier_stats["UNTAGGED"]
+        chips.append({"t": "UNTAGGED", "lbl": "早期", "pct": round(scred / sw * 100) if sw > 0 else 0, "ok": ok, "n": n, "err": n - ok})
+
+    return {
+        "level": total,
+        "segs": segs,
+        "sev": {
+            "blank": sev_counts["blank"],
+            "heavy": sev_counts["heavy"],
+            "mod": sev_counts["mod"],
+            "mild": sev_counts["mild"],
+        },
+        "sampleN": len(valid_attempts),
+        "correctN": correct_n,
+        "superseded_error_count": superseded_count,
+        "inlineBadge": inline_badge,
+        "tierChips": chips,
+        "trendDir": trend_dir,
+        "trendLabel": trend_label,
+    }
+
+
 def build_summary(
     root: Path,
     subject: str | None = None,
@@ -1587,6 +1863,12 @@ def build_summary(
             superseded_max_rank=sup_rank,
             superseded_before_date=sup_before,
         )
+        ladder_mastery = compute_four_tier_ladder(
+            valid_attempts,
+            reference_date=latest_date_by_subject.get(kp_subject),
+            superseded_max_rank=sup_rank,
+            superseded_before_date=sup_before,
+        )
         mistakes = [a for a in valid_attempts if a["val"] == 0]
         blank_mistakes = [a for a in mistakes if a["is_blank"]]
         err_counter = Counter(err for m in mistakes for err in (m["error_types"] or (["未作答/不会做"] if m["is_blank"] else [])))
@@ -1602,6 +1884,7 @@ def build_summary(
             "tier_mastery": tiered["tier_mastery"],
             "tier_breakdown": tiered["tier_breakdown"],
             "dynamic_mastery": dynamic_mastery,
+            "ladder_mastery": ladder_mastery,
             "recent_seq": [a["val"] for a in recent_slice],
             "recent_tiers": [a["difficulty_level"] for a in recent_slice],
             "recent_dates": [a["date"] for a in recent_slice],

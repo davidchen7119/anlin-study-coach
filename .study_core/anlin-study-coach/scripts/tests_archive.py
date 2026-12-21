@@ -587,6 +587,85 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(slipping["flat_accuracy"], 50)
         self.assertLessEqual(slipping["dynamic_score"], 20)
 
+    def test_classify_error_severity_five_levels(self) -> None:
+        self.assertEqual(archive.classify_error_severity({"val": 1, "verdict": "correct"})[:2], (1.0, "ok"))
+        self.assertEqual(
+            archive.classify_error_severity({"val": 0, "verdict": "incorrect", "error_types": ["抄错数字"]})[:2],
+            (0.75, "mild"),
+        )
+        self.assertEqual(
+            archive.classify_error_severity({"val": 0, "verdict": "incorrect", "error_types": ["漏填表格"]})[:2],
+            (0.50, "mod"),
+        )
+        self.assertEqual(
+            archive.classify_error_severity(
+                {"val": 0, "verdict": "incorrect", "error_types": ["圆面积公式与周长公式混淆"]}
+            )[:2],
+            (0.15, "heavy"),
+        )
+        self.assertEqual(
+            archive.classify_error_severity(
+                {"val": 0, "verdict": "incorrect", "answer_status": "not_answered", "is_blank": True, "error_types": ["未作答/不会做"]}
+            )[:2],
+            (0.0, "blank"),
+        )
+
+    def test_four_tier_ladder_untested_high_tiers_and_sample_accumulation(self) -> None:
+        # 1. High-volume L1-only lights L1 near 1.0, while L2-L4 stay visibly untested (0).
+        l1_only = archive.compute_four_tier_ladder(
+            [{"date": "2026-12-20", "val": 1, "difficulty_level": "L1"} for _ in range(30)],
+            reference_date="2026-12-20",
+        )
+        self.assertEqual(l1_only["level"], 1.0)
+        self.assertTrue(l1_only["segs"][0]["tested"])
+        self.assertGreaterEqual(l1_only["segs"][0]["v"], 95)
+        for seg in l1_only["segs"][1:]:
+            self.assertFalse(seg["tested"])
+            self.assertEqual(seg["v"], 0)
+
+        # 2. Small sample 4/4 (0 errors) stays blue-accumulating (pureOk=True, v < 80), not fake 100%.
+        small_pure = archive.compute_four_tier_ladder(
+            [{"date": "2026-12-20", "val": 1, "difficulty_level": "L2"} for _ in range(4)],
+            reference_date="2026-12-20",
+        )
+        self.assertEqual(small_pure["inlineBadge"]["k"], "blue")
+        self.assertTrue(small_pure["segs"][1]["pureOk"])
+        self.assertLess(small_pure["segs"][1]["v"], 80)
+
+    def test_four_tier_ladder_severity_distinction_and_per_tier_pure_ok(self) -> None:
+        # 1. Minor copy typo causes far less ladder drop than blank/unsolved mistakes.
+        base_ok = [{"date": "2026-12-20", "val": 1, "difficulty_level": "L2"} for _ in range(6)]
+        mild_case = archive.compute_four_tier_ladder(
+            base_ok + [
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L2", "error_types": ["抄错数字"]},
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L2", "error_types": ["约分未最简"]},
+            ],
+            reference_date="2026-12-20",
+        )
+        blank_case = archive.compute_four_tier_ladder(
+            base_ok + [
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L2", "is_blank": True, "error_types": ["未作答/不会做"]},
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L2", "is_blank": True, "error_types": ["未作答/不会做"]},
+            ],
+            reference_date="2026-12-20",
+        )
+        self.assertGreater(mild_case["level"], blank_case["level"])
+        self.assertEqual(mild_case["inlineBadge"]["t"], "0 概念错")
+        self.assertEqual(blank_case["sev"]["blank"], 2)
+
+        # 2. Per-tier pureOk: L2 typo + L3 1/1 keeps L3 pureOk=True (blue accumulating, never red!).
+        mixed = archive.compute_four_tier_ladder(
+            base_ok + [
+                {"date": "2026-12-20", "val": 0, "difficulty_level": "L2", "error_types": ["抄错数字"]},
+                {"date": "2026-12-20", "val": 1, "difficulty_level": "L3"},
+            ],
+            reference_date="2026-12-20",
+        )
+        l3_seg = mixed["segs"][2]
+        self.assertTrue(l3_seg["tested"])
+        self.assertTrue(l3_seg["pureOk"])
+        self.assertEqual(l3_seg["directN"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
