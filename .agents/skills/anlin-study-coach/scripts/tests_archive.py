@@ -666,6 +666,42 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(l3_seg["pureOk"])
         self.assertEqual(l3_seg["directN"], 1)
 
+    def test_exam_score_bridge_full_and_partial_coverage(self) -> None:
+        # 1. Single block decomposition strictly conserves total points: proven + risk + unv == exam_pts
+        ld = archive.compute_four_tier_ladder(
+            [{"date": "2026-12-20", "val": 1, "difficulty_level": "L2"} for _ in range(8)]
+            + [{"date": "2026-12-20", "val": 0, "difficulty_level": "L2", "error_types": ["概念公式混淆"]} for _ in range(2)],
+            reference_date="2026-12-20",
+        )
+        pts = archive.compute_block_exam_points(20, ld)
+        self.assertAlmostEqual(pts["provenPts"] + pts["riskPts"] + pts["unvPts"], 20.0, places=1)
+        self.assertGreater(pts["riskPts"], 0.0)
+        # Untested block puts 100% into unvPts with 0 risk
+        empty_pts = archive.compute_block_exam_points(30, None)
+        self.assertEqual(empty_pts, {"provenPts": 0.0, "riskPts": 0.0, "unvPts": 30.0})
+
+        # 2. Full 100-pt coverage: estScore == 100 - risk
+        full_bridge = archive.compute_exam_score_bridge(
+            [
+                {"name": "圆与扇形", "pts": 40, "cur": 2.0, "provenPts": 25.0, "riskPts": 10.0, "unvPts": 5.0},
+                {"name": "分数运算", "pts": 60, "cur": 2.5, "provenPts": 45.0, "riskPts": 5.0, "unvPts": 10.0},
+            ]
+        )
+        self.assertEqual(full_bridge["coveredPts"], 100.0)
+        self.assertEqual(full_bridge["risk"], 15.0)
+        self.assertEqual(full_bridge["estScore"], 85.0)
+
+        # 3. Partial 70-pt coverage (e.g., English missing 30-pt Listening): scales strictly over 70 covered pts!
+        partial_bridge = archive.compute_exam_score_bridge(
+            [
+                {"name": "笔试板块", "pts": 70, "cur": 1.6, "provenPts": 33.4, "riskPts": 6.8, "unvPts": 29.8},
+                {"name": "小学英语听力", "pts": 30, "cur": None, "provenPts": 0.0, "riskPts": 0.0, "unvPts": 30.0},
+            ]
+        )
+        self.assertEqual(partial_bridge["coveredPts"], 70.0)
+        self.assertEqual(partial_bridge["estScore"], 90.3)
+        self.assertEqual(partial_bridge["ceiling"], 93.2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

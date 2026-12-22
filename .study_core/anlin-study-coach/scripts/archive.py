@@ -60,6 +60,7 @@ ERROR_SEVERITY_LABELS = {
     "heavy": "概念/语法错（计 0.15）",
     "blank": "空白/不会（计 0.00）",
 }
+EXAM_TIER_WEIGHTS = {"L1": 0.35, "L2": 0.40, "L3": 0.15, "L4": 0.10}
 CONFIDENCE = {"high", "medium", "low"}
 PROCESSING = {"reviewed", "needs_followup"}
 OBSERVATION_STRENGTH = {"single_observation", "repeated_in_batch", "cross_date"}
@@ -1724,6 +1725,86 @@ def compute_four_tier_ladder(
         "tierChips": chips,
         "trendDir": trend_dir,
         "trendLabel": trend_label,
+    }
+
+
+def compute_block_exam_points(
+    exam_pts: float,
+    ladder: dict[str, Any] | None,
+    tier_weights: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Decompose a block's exam weight into provenPts + riskPts + unvPts == exam_pts.
+
+    Uses standard exam difficulty distribution (default L1 35% / L2 40% / L3 15% / L4 10%):
+      - Untested tiers go entirely to `unvPts` (never guessed as pass or fail).
+      - Tested tiers split into `provenPts` (wt * min(s, q)), `riskPts` (wt * (1 - q)),
+        and `unvPts` (remaining sample-accumulation gap).
+    """
+    weights = tier_weights or EXAM_TIER_WEIGHTS
+    if not ladder or not ladder.get("segs"):
+        return {"provenPts": 0.0, "riskPts": 0.0, "unvPts": round(float(exam_pts), 1)}
+    prov = risk = unv = 0.0
+    for sg in ladder["segs"]:
+        wt = float(exam_pts) * weights[sg["t"]]
+        if not sg.get("tested"):
+            unv += wt
+        else:
+            s = sg["v"] / 100.0
+            q = sg["acc"] / 100.0
+            p_t = wt * min(s, q)
+            e_t = wt * (1.0 - q)
+            u_t = max(0.0, wt - p_t - e_t)
+            prov += p_t
+            risk += e_t
+            unv += u_t
+    prov_r = round(prov, 1)
+    risk_r = round(risk, 1)
+    unv_r = round(max(0.0, float(exam_pts) - prov_r - risk_r), 1)
+    return {"provenPts": prov_r, "riskPts": risk_r, "unvPts": unv_r}
+
+
+def compute_exam_score_bridge(
+    block_entries: list[dict[str, Any]],
+    full_score: float = 100.0,
+) -> dict[str, Any]:
+    """Aggregate block-level exam point breakdowns into a unified subject-level ruler & gap bridge.
+
+    Each entry in `block_entries` should contain:
+      `name` (or `n`), `pts`, `cur` (0.0-4.0 or None), `provenPts`, `riskPts`, `unvPts`.
+    For partially covered subjects (e.g., English missing 30-pt Listening), `estScore` scales
+    strictly over `coveredPts` (`(coveredPts - risk) / coveredPts * full_score`) rather than
+    silently granting full marks to untested exam sections.
+    """
+    tot_pts = round(sum(float(b["pts"]) for b in block_entries), 1)
+    covered_pts = round(sum(float(b["pts"]) for b in block_entries if b.get("cur") is not None), 1)
+    proven = round(sum(float(b["provenPts"]) for b in block_entries), 1)
+    risk = round(sum(float(b["riskPts"]) for b in block_entries), 1)
+    unv = round(max(0.0, tot_pts - proven - risk), 1)
+    ceiling = round(tot_pts - risk, 1)
+    est_score = round((covered_pts - risk) / covered_pts * full_score, 1) if covered_pts > 0 else None
+    avg_lvl = (
+        round(
+            sum(float(b["pts"]) * float(b["cur"]) for b in block_entries if b.get("cur") is not None) / covered_pts,
+            1,
+        )
+        if covered_pts > 0
+        else None
+    )
+    ranked = sorted([b for b in block_entries if float(b.get("riskPts", 0)) > 0], key=lambda x: -float(x["riskPts"]))
+    top2 = ranked[:2]
+    top2_sum = round(sum(float(b["riskPts"]) for b in top2), 1)
+    return {
+        "totalPts": tot_pts,
+        "coveredPts": covered_pts,
+        "proven": proven,
+        "risk": risk,
+        "unv": unv,
+        "ceiling": ceiling,
+        "estScore": est_score,
+        "avgLvl": avg_lvl,
+        "topRiskNames": [b.get("name", b.get("n", "")) for b in top2],
+        "topRiskSum": top2_sum,
+        "topRiskShare": round(top2_sum / risk * 100) if risk > 0 else 0,
     }
 
 
